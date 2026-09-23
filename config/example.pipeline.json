@@ -1,0 +1,33 @@
+{
+  "darks": [
+    "/data/observing-run/darks/dark_001.fits"
+  ],
+  "flats": [
+    "/data/observing-run/flats/flat_001.fits"
+  ],
+  "lights": [
+    "/data/observing-run/lights/light_001.fits"
+  ],
+  "output_dir": "/data/observing-run/output",
+  "target": {
+    "label": "TARGET-01",
+    "x": 1024.5,
+    "y": 1024.5
+  },
+  "comparisons": [
+    {
+      "label": "COMP-01",
+      "x": 918.2,
+      "y": 1110.7
+    }
+  ],
+  "aperture_radius": 5.0,
+  "annulus_inner": 8.0,
+  "annulus_outer": 12.0,
+  "align_frames": true,
+  "solve_wcs": true,
+  "solve_field_executable": "auto",
+  "workflow_mode": "variable_star",
+  "save_intermediates": true,
+  "generate_diagnostics": true
+}

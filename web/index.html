@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NEON Astro Console</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="ambient-grid"></div>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">N<span>//</span>A</div>
+          <div>
+            <strong>NEON ASTRO</strong>
+            <small>PHOTOMETRY CONSOLE</small>
+          </div>
+        </div>
+        <nav>
+          <a class="active" href="#overview"><span>01</span> Overview</a>
+          <a href="#frames"><span>02</span> Frame Bay</a>
+          <a href="#pipeline"><span>03</span> Pipeline</a>
+          <a href="#results"><span>04</span> Diagnostics</a>
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="engine-state">
+            <span class="pulse"></span>
+            <div>
+              <small>ENGINE</small>
+              <strong id="engine-label">PYTHON CORE</strong>
+            </div>
+          </div>
+          <div class="version">LOCAL WORKSTATION <span id="version">v0.1.0</span></div>
+        </div>
+      </aside>
+
+      <main>
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">OBSERVATORY SYSTEMS / SCIENCE OPERATIONS</p>
+            <h1>Photometry Workstation</h1>
+          </div>
+          <div class="topbar-actions">
+            <button id="demo-button" class="button ghost">Load Demo Run</button>
+            <button id="scan-button" class="button secondary">Stage & Read FITS</button>
+            <button id="scan-output-button" class="button secondary">Scan Directory</button>
+            <button id="resume-button" class="button secondary">Resume Products</button>
+            <button id="stop-button" class="button ghost">Stop Active Job</button>
+            <button id="archive-button" class="button ghost">Sync Output to Archive</button>
+            <button id="calibrate-button" class="button primary">Execute Calibration</button>
+          </div>
+        </header>
+
+        <section id="overview" class="overview-grid">
+          <article class="panel dataset-panel">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">DATASET INGEST</p>
+                <h2>Observation Run</h2>
+              </div>
+              <span id="scan-state" class="chip">Awaiting scan</span>
+            </div>
+            <label class="field wide">
+              <span>FITS root directory</span>
+              <div class="input-row">
+                <input id="root-path" type="text" placeholder="C:\observatory\2026-05-31" />
+              </div>
+            </label>
+            <label class="field wide">
+              <span>Output directory</span>
+              <input id="output-path" type="text" placeholder="C:\observatory\2026-05-31\output" />
+            </label>
+            <label class="field wide">
+              <span>Science preset</span>
+              <select id="workflow-mode">
+                <option value="exoplanet_transit">Exoplanet transit</option>
+                <option value="dso">DSO color</option>
+                <option value="variable_star">Variable star photometry</option>
+              </select>
+            </label>
+            <div class="preset-buttons" role="group" aria-label="Science presets">
+              <button class="preset-button active" type="button" data-preset="exoplanet_transit">
+                <strong>EXOPLANET TRANSIT</strong>
+                <span>Transit differential photometry</span>
+              </button>
+              <button class="preset-button" type="button" data-preset="dso">
+                <strong>DSO</strong>
+                <span>Multi-filter color calibration</span>
+              </button>
+              <button class="preset-button" type="button" data-preset="variable_star">
+                <strong>VARIABLE STAR</strong>
+                <span>Multi-filter light curves</span>
+              </button>
+            </div>
+            <div class="sample-test-buttons" role="group" aria-label="Generated sample FITS tests">
+              <button id="exoplanet-test-button" class="button secondary sample-test-button" type="button" data-sample-preset="exoplanet_transit">Exoplanet Test</button>
+              <button id="variable-test-button" class="button secondary sample-test-button" type="button" data-sample-preset="variable_star">Variable Star Test</button>
+              <button id="dso-test-button" class="button secondary sample-test-button" type="button" data-sample-preset="dso">DSO Test</button>
+            </div>
+            <label class="field wide">
+              <span>Archive destination <em>D: run directory; optional</em></span>
+              <input id="archive-path" type="text" placeholder="D:\ASTRO\Astrophotography\BD16_3058" />
+            </label>
+            <div class="toggles compact-toggle">
+              <label><input id="archive-on-complete" type="checkbox" /><span></span> Sync completed products back to archive automatically</label>
+            </div>
+            <div class="stats">
+              <div><strong id="dark-count">0</strong><span>DARKS</span></div>
+              <div><strong id="flat-count">0</strong><span>FLATS</span></div>
+              <div><strong id="light-count">0</strong><span>LIGHTS</span></div>
+              <div><strong id="wcs-count">0</strong><span>WCS READY</span></div>
+            </div>
+          </article>
+
+          <article class="panel status-panel">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">PROCESS MONITOR</p>
+                <h2 id="job-title">Standby</h2>
+              </div>
+              <span id="job-chip" class="chip">IDLE</span>
+            </div>
+            <div class="progress-track"><div id="progress-fill"></div></div>
+            <div class="progress-meta">
+              <span>PIPELINE PROGRESS</span>
+              <strong id="progress-label">0%</strong>
+            </div>
+            <div class="workflow">
+              <div class="workflow-node" data-stage="1"><b>01</b><span>MASTERS</span></div>
+              <i></i>
+              <div class="workflow-node" data-stage="2"><b>02</b><span>CALIBRATE</span></div>
+              <i></i>
+              <div class="workflow-node" data-stage="3"><b>03</b><span>WCS SOLVE</span></div>
+              <i></i>
+              <div class="workflow-node" data-stage="4"><b>04</b><span>ALIGN</span></div>
+              <i></i>
+              <div class="workflow-node" data-stage="5"><b>05</b><span>STACK</span></div>
+            </div>
+          </article>
+        </section>
+
+        <section id="frames" class="panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">FRAME BAY / CLASSIFICATION</p>
+              <h2>FITS Manifest</h2>
+            </div>
+            <span id="manifest-total" class="panel-note">0 frames discovered</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>TYPE</th><th>FILENAME</th><th>EXPOSURE</th><th>FILTER</th><th>DIMENSIONS</th><th>WCS</th></tr>
+              </thead>
+              <tbody id="manifest-body">
+                <tr><td colspan="6" class="empty">Load a demo run or scan a directory to begin.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel products-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">CALIBRATION PRODUCTS</p>
+              <h2>Preprocessing Output Bay</h2>
+            </div>
+            <span id="calibration-chip" class="chip">NOT RUN</span>
+          </div>
+          <div class="product-grid">
+            <div><span>MASTER DARK</span><strong id="product-dark">Awaiting calibration</strong></div>
+            <div><span>MASTER FLAT</span><strong id="product-flat">Awaiting calibration</strong></div>
+            <div><span>CALIBRATED LIGHTS</span><strong id="product-calibrated">Awaiting calibration</strong></div>
+            <div><span>ALIGNED LIGHTS</span><strong id="product-aligned">Awaiting calibration</strong></div>
+            <div><span>ALIGNED STACK</span><strong id="product-stack">Awaiting calibration</strong></div>
+            <div><span>SCIENCE RMS</span><strong id="product-rms">Awaiting calibration</strong></div>
+            <div><span>COLOR / FILTER STACKS</span><strong id="product-imaging">Photometry preset</strong></div>
+            <div><span>ARCHIVE SYNC</span><strong id="product-archive">Not configured</strong></div>
+          </div>
+          <div id="imaging-preview-panel" class="imaging-preview-panel">
+            <h3>ASTROPHOTOGRAPHY LRGB PREVIEW</h3>
+            <img id="imaging-preview" alt="Combined LRGB astrophotography preview" />
+          </div>
+        </section>
+
+        <section class="panel quality-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">FRAME QUALITY REVIEW</p>
+              <h2>Keep / Reject Calibrated Lights</h2>
+            </div>
+            <span id="quality-chip" class="chip">AWAITING CALIBRATION</span>
+          </div>
+          <p class="scout-note">Frames are scored against the recent accepted sequence using median stellar FWHM, masked-background standard deviation, and masked-background median. Flagged frames stay excluded until you explicitly keep them. You can manually reject any clean frame before rebuilding the stack.</p>
+          <div id="quality-summary" class="vetting-summary">Run calibration to measure per-frame quality.</div>
+          <div class="quality-actions">
+            <button id="keep-flagged" class="button secondary" disabled>KEEP ALL FLAGGED</button>
+            <button id="reject-flagged" class="button secondary" disabled>REJECT ALL FLAGGED</button>
+            <label class="inline-label">
+              <span>STACK METHOD</span>
+              <select id="stack-method" disabled>
+                <option value="median">Median</option>
+                <option value="mean">Mean</option>
+                <option value="sigma_clip">Sigma Clip</option>
+              </select>
+            </label>
+            <button id="finalize-review" class="button secondary" disabled>APPLY REVIEW &amp; REBUILD STACK</button>
+            <span id="quality-status">No review decisions pending.</span>
+          </div>
+          <div class="table-wrap quality-table-wrap">
+            <table>
+              <thead>
+                <tr><th>FRAME</th><th>FWHM</th><th>BG STDV</th><th>BG MEDIAN</th><th>FLAGS</th><th>STATE</th><th>PREVIEW</th><th>DECISION</th></tr>
+              </thead>
+              <tbody id="quality-body">
+                <tr><td colspan="8" class="empty">Run calibration to populate frame quality metrics.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="scout-panel" class="panel scout-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">VARIABILITY RMS SCOUT</p>
+              <h2>Candidate Source Selection</h2>
+            </div>
+            <span id="scout-chip" class="chip">AWAITING CALIBRATION</span>
+          </div>
+          <p class="scout-note">RMS peaks are cross-checked against real sources in the aligned stack, ensemble-normalized flux, frame FWHM, and focus correlation. This is an excess-scatter navigation aid, not a transit detector: shallow or slow transits may rank low, and focus correlation requests review rather than rejection. Shift+left-click either preview to append a science target. Normal left-click appends a comparison star.</p>
+          <div id="vetting-summary" class="vetting-summary">Run calibration to measure field quality and vet RMS residuals.</div>
+          <div class="selection-actions">
+            <button id="scout-button" class="button secondary">Start / Refresh Background Scout</button>
+            <button id="clear-selections" class="button ghost">Clear Selections</button>
+          </div>
+          <div class="scout-layout">
+            <div class="scout-image">
+              <h3>ALIGNED STACK / MANUAL SELECTION</h3>
+              <img id="stack-preview" alt="Aligned calibrated stack preview" />
+            </div>
+            <div class="scout-image">
+              <h3>RMS RESIDUAL MAP / CANDIDATE PEAKS</h3>
+              <div class="rms-preview-wrap">
+                <img id="rms-preview" alt="Variability RMS candidate preview" />
+                <canvas id="rms-overlay"></canvas>
+                <div id="rms-tooltip" class="rms-tooltip"></div>
+              </div>
+            </div>
+            <div class="candidate-panel">
+              <h3>RANKED EXCESS-SCATTER CANDIDATES</h3>
+              <div id="candidate-list" class="candidate-list">
+                <p>Run calibration to generate the RMS scout.</p>
+              </div>
+              <div id="selection-status" class="selection-status">No sources selected. Shift+click for targets; click for comparisons.</div>
+            </div>
+          </div>
+        </section>
+
+        <section id="pipeline" class="pipeline-grid">
+          <article id="science-source-panel" class="panel">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">SOURCE REGISTRY</p>
+                <h2>Science Targets & Comparisons</h2>
+              </div>
+            </div>
+            <div class="form-grid">
+              <label class="field wide">
+                <span>Science targets <em>one per line: label, x, y</em></span>
+                <textarea id="targets" rows="5" placeholder="TARGET-01, 1986.0, 1070.0"></textarea>
+              </label>
+              <label class="field wide">
+                <span>Comparison stars <em>one per line: label, x, y</em></span>
+                <textarea id="comparisons" rows="5" placeholder="COMP-01, 82.4, 113.6"></textarea>
+              </label>
+            </div>
+          </article>
+
+          <article id="measurement-panel" class="panel">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">MEASUREMENT MATRIX</p>
+                <h2>Pipeline Configuration</h2>
+              </div>
+            </div>
+            <div class="form-grid">
+              <label class="field"><span>Aperture radius</span><input id="aperture" type="number" value="5" step="0.5" /></label>
+              <label class="field"><span>Annulus inner</span><input id="annulus-inner" type="number" value="8" step="0.5" /></label>
+              <label class="field"><span>Annulus outer</span><input id="annulus-outer" type="number" value="12" step="0.5" /></label>
+              <label class="field"><span>Plate solver</span><input id="solver" value="auto" /></label>
+              <label id="detrend-method-field" class="field">
+                <span>Detrending</span>
+                <select id="detrend-method">
+                  <option value="polynomial">Polynomial</option>
+                  <option value="svg">SVG / Savitzky-Golay</option>
+                </select>
+              </label>
+              <label id="detrend-degree-field" class="field">
+                <span>Polynomial degree</span>
+                <input id="detrend-degree" type="number" value="1" min="0" max="5" step="1" />
+              </label>
+            </div>
+            <div class="aperture-recommendation">
+              <span id="aperture-recommendation">Select stars to calculate FWHM-based aperture settings.</span>
+              <button id="apply-aperture-recommendation" class="button ghost" disabled>Apply Recommended Settings</button>
+            </div>
+            <div class="toggles">
+              <label><input id="solve-wcs" type="checkbox" checked /><span></span> WCS solve when absent</label>
+              <label><input id="align" type="checkbox" checked /><span></span> Phase-correlation alignment</label>
+              <label><input id="diagnostics" type="checkbox" checked /><span></span> Full PSF diagnostic reports</label>
+            </div>
+            <button id="photometry-button" class="button secondary analysis-button">Run Photometry Analysis</button>
+          </article>
+        </section>
+
+        <section class="panel batch-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">WSL / SLURM CONTROL DECK</p>
+              <h2>Cluster Batch Execution</h2>
+            </div>
+            <span id="batch-chip" class="chip">NOT EXPORTED</span>
+          </div>
+          <div class="batch-layout">
+            <div>
+              <div class="form-grid batch-form">
+                <label class="field"><span>Job name</span><input id="batch-name" value="neon-photometry" /></label>
+                <label class="field"><span>Time limit</span><input id="batch-time" value="02:00:00" /></label>
+                <label class="field"><span>Memory</span><input id="batch-memory" value="8G" /></label>
+                <label class="field"><span>CPUs</span><input id="batch-cpus" type="number" value="4" min="1" max="256" /></label>
+                <label class="field"><span>Partition <em>optional</em></span><input id="batch-partition" placeholder="compute" /></label>
+              </div>
+              <div class="batch-actions">
+                <button id="batch-export" class="button secondary">Export Slurm Job</button>
+                <button id="batch-submit" class="button primary">Submit via WSL</button>
+              </div>
+              <p id="batch-status" class="batch-status">Prepare a WSL-compatible JSON manifest and sbatch file from this pipeline configuration.</p>
+            </div>
+            <pre id="batch-preview"># Slurm script preview will appear here.</pre>
+          </div>
+        </section>
+
+        <section class="monitor-grid">
+          <article class="panel">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">TELEMETRY STREAM</p>
+                <h2>Pipeline Log</h2>
+              </div>
+            </div>
+            <pre id="logs">Console initialized. Awaiting dataset.</pre>
+          </article>
+          <article class="panel plot-panel">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">QUICKLOOK</p>
+                <h2>Differential Light Curve</h2>
+              </div>
+            </div>
+            <canvas id="quicklook" width="760" height="260"></canvas>
+          </article>
+        </section>
+
+        <section id="results" class="panel results-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">ANALYSIS PRODUCTS</p>
+              <h2>Diagnostic Report Browser</h2>
+            </div>
+            <div class="report-controls">
+              <label for="report-select">FRAME REPORT</label>
+              <select id="target-result-select"><option>No targets yet</option></select>
+              <select id="report-select"><option>No reports yet</option></select>
+              <a id="csv-link" class="button ghost disabled" href="#">CSV Export</a>
+            </div>
+          </div>
+          <div class="report-grid">
+            <div>
+              <h3>SESSION SUMMARY</h3>
+              <img id="summary-image" alt="Session light curve summary" />
+            </div>
+            <div>
+              <h3>PSF DIAGNOSTIC</h3>
+              <img id="diagnostic-image" alt="Per-frame PSF diagnostic" />
+            </div>
+          </div>
+        </section>
+
+        <section id="light-curve-analysis" class="panel periodogram-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">LIGHT CURVE ANALYSIS</p>
+              <h2>Periodogram & AAS Figures</h2>
+            </div>
+            <span id="periodogram-chip" class="chip">AWAITING CSV</span>
+          </div>
+          <div class="periodogram-controls">
+            <label class="field wide">
+              <span>Photometry CSV</span>
+              <select id="photometry-csv-select"><option>No photometry CSV yet</option></select>
+            </label>
+            <label class="field">
+              <span>Periodogram method</span>
+              <select id="periodogram-method">
+                <option value="lomb_scargle">Lomb-Scargle</option>
+                <option value="dft">DFT</option>
+                <option value="fft">FFT</option>
+              </select>
+            </label>
+            <button id="periodogram-button" class="button secondary">Run Periodogram</button>
+            <button id="aas-plot-button" class="button secondary">Create AAS Plot</button>
+          </div>
+          <div class="analysis-output-grid">
+            <div>
+              <h3>PERIODOGRAM / DRW MODEL</h3>
+              <img id="periodogram-image" alt="Periodogram analysis preview" />
+              <p id="periodogram-summary" class="analysis-summary">Select a CSV and run a periodogram.</p>
+            </div>
+            <div>
+              <h3>AMERICAN ASTRONOMICAL SOCIETY STYLE FIGURE</h3>
+              <img id="aas-plot-image" alt="AAS style publishable light curve" />
+              <p id="aas-plot-summary" class="analysis-summary">Create a publication-style PNG/PDF from the selected CSV.</p>
+            </div>
+          </div>
+        </section>
+
+        <footer>
+          <span>NEON ASTRO // LOCAL SCIENCE OPERATIONS</span>
+          <span>CALIBRATION / WCS / ALIGNMENT / APERTURE / PSF</span>
+        </footer>
+      </main>
+    </div>
+    <script src="/app.js"></script>
+  </body>
+</html>
