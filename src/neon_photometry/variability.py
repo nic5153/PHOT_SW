@@ -27,6 +27,11 @@ def _robust_sigma(values: np.ndarray) -> float:
     return float(1.4826 * np.median(np.abs(finite - median)))
 
 
+def _finite_median(values, axis=None):
+    """Missing coverage stays missing, without all-NaN reduction warnings."""
+    return np.ma.median(np.ma.masked_invalid(values), axis=axis).filled(np.nan)
+
+
 def _safe_correlation(left: np.ndarray, right: np.ndarray) -> float:
     valid = np.isfinite(left) & np.isfinite(right)
     if np.count_nonzero(valid) < 4:
@@ -162,9 +167,18 @@ def measure_frame_quality(data: np.ndarray) -> dict[str, float | int | None]:
             "background_std": None,
             "detected_sources": 0,
             "median_fwhm": None,
+            "stellar_flux": None,
+            "quality_version": 2,
         }
-    sources = detect_stack_sources(data, limit=250, threshold_sigma=5.0)
-    background_median, background_std = _background_metrics(data, sources)
+    # Remove broad gradients only for detection; photometry uses original pixels.
+    fill = float(np.median(finite_values))
+    detection = np.nan_to_num(np.asarray(data, dtype=np.float32), nan=fill)
+    detection = detection - gaussian_filter(detection, sigma=12.0)
+    sources = detect_stack_sources(detection, limit=2000, threshold_sigma=5.0)
+    fluxes = sorted((float(_aperture_flux(data, s["x"], s["y"])) for s in sources[:80]), reverse=True)
+    fluxes = [f for f in fluxes if np.isfinite(f) and f > 0]
+    stellar_flux = float(np.median(fluxes[:20])) if len(fluxes) >= 5 else None
+    background_median, background_std = _background_metrics(data, sources[:250])
     source_fwhm = np.asarray(
         [_source_fwhm(data, source["x"], source["y"]) for source in sources[:80]],
         dtype=np.float64,
@@ -174,6 +188,8 @@ def measure_frame_quality(data: np.ndarray) -> dict[str, float | int | None]:
         "background_median": background_median,
         "background_std": background_std,
         "detected_sources": len(sources),
+        "stellar_flux": stellar_flux,
+        "quality_version": 2,
         "median_fwhm": float(np.median(finite_fwhm)) if finite_fwhm.size else None,
     }
 
@@ -261,7 +277,7 @@ def vet_variable_sources(
         )
     flux_matrix = np.asarray(frame_fluxes, dtype=np.float64).T
     source_fwhm_matrix = np.asarray(frame_source_fwhm, dtype=np.float64).T
-    source_medians = np.nanmedian(flux_matrix, axis=1)
+    source_medians = _finite_median(flux_matrix, axis=1)
     valid_source = np.isfinite(source_medians) & (source_medians > 0)
     sources = [source for source, valid in zip(sources, valid_source) if valid]
     flux_matrix = flux_matrix[valid_source]
@@ -272,23 +288,40 @@ def vet_variable_sources(
         return [], {"stack_sources": 0, "likely_variables": 0, "review_sources": 0}
 
     ratios = flux_matrix / source_medians[:, None]
-    transparency = np.nanmedian(ratios, axis=0)
-    normalized_flux = ratios / transparency[None, :]
+    transparency = _finite_median(ratios, axis=0)
+    # Do not let a candidate dilute its own signal in the reference ensemble.
+    normalized_flux = np.full_like(ratios, np.nan)
+    for index in range(len(sources)):
+        others = np.delete(ratios, index, axis=0)
+        if others.size:
+            reference = _finite_median(others, axis=0)
+            np.divide(ratios[index], reference, out=normalized_flux[index],
+                      where=np.isfinite(reference) & (reference > 0))
     fractional_scatter = np.asarray(
         [_robust_sigma(light_curve - 1.0) for light_curve in normalized_flux]
     )
     scatter_floor = float(np.nanmedian(fractional_scatter))
     scatter_width = max(_robust_sigma(fractional_scatter), scatter_floor * 0.15, 1e-6)
+    # Compare stars of similar brightness; the noise floor is magnitude-dependent.
+    scores = []
+    for index, flux in enumerate(source_medians):
+        peers = np.argsort(np.abs(np.log(source_medians / flux)))
+        peers = peers[peers != index][:20]
+        values = fractional_scatter[peers]
+        floor = float(np.nanmedian(values)) if values.size else scatter_floor
+        width = max(_robust_sigma(values), floor * 0.15, 1e-6)
+        scores.append(float((fractional_scatter[index] - floor) / width))
 
-    frame_fwhm = np.nanmedian(source_fwhm_matrix[: min(len(sources), 40)], axis=0)
-    fwhm_span = float(np.nanmax(frame_fwhm) - np.nanmin(frame_fwhm))
+    frame_fwhm = _finite_median(source_fwhm_matrix[: min(len(sources), 40)], axis=0)
+    valid_fwhm = frame_fwhm[np.isfinite(frame_fwhm)]
+    fwhm_span = float(np.ptp(valid_fwhm)) if valid_fwhm.size else 0.0
     rms_finite = rms_map[np.isfinite(rms_map)]
     rms_median = float(np.median(rms_finite)) if rms_finite.size else 0.0
     rms_width = max(_robust_sigma(rms_finite), 1e-12)
 
     reviewed: list[dict[str, object]] = []
-    for source, light_curve, scatter, source_fwhm in zip(
-        sources, normalized_flux, fractional_scatter, source_fwhm_matrix
+    for source, light_curve, scatter, source_fwhm, score in zip(
+        sources, normalized_flux, fractional_scatter, source_fwhm_matrix, scores
     ):
         x = float(source["x"])
         y = float(source["y"])
@@ -296,7 +329,7 @@ def vet_variable_sources(
         local_fwhm_correlation = _safe_correlation(light_curve, source_fwhm)
         rms_value = float(rms_map[int(round(y)), int(round(x))])
         rms_snr = float((rms_value - rms_median) / rms_width)
-        variability_score = float((scatter - scatter_floor) / scatter_width)
+        variability_score = score
         flags: list[str] = []
         focus_correlated = (
             fwhm_span >= 0.15
@@ -309,9 +342,13 @@ def vet_variable_sources(
         if frame_count < 8:
             flags.append("short_sequence")
 
-        strong_excess = variability_score >= 4.0 and rms_snr >= 4.0
-        moderate_excess = variability_score >= 2.5 and rms_snr >= 3.0
-        if strong_excess and not focus_correlated and "possible_saturation" not in flags:
+        if len(sources) < 5:
+            flags.append("small_comparison_ensemble")
+        if np.count_nonzero(np.isfinite(light_curve)) < max(8, frame_count * 0.8):
+            flags.append("insufficient_valid_measurements")
+        strong_excess = variability_score >= 4.0
+        moderate_excess = variability_score >= 2.5
+        if strong_excess and not flags:
             status = "likely_variable"
         elif moderate_excess or focus_correlated:
             status = "review"
@@ -326,7 +363,8 @@ def vet_variable_sources(
                 "fractional_scatter": float(scatter),
                 "variability_score": variability_score,
                 "rms": rms_value,
-                "rms_snr": rms_snr,
+                "rms_snr": rms_snr,  # Legacy name: robust image contrast, not statistical S/N.
+                "rms_contrast": rms_snr,
                 "focus_correlation": focus_correlation,
                 "local_fwhm_correlation": local_fwhm_correlation,
                 "flags": flags,
@@ -348,7 +386,7 @@ def vet_variable_sources(
         "likely_variables": sum(item["status"] == "likely_variable" for item in retained),
         "review_sources": sum(item["status"] == "review" for item in retained),
         "frame_count": frame_count,
-        "median_fwhm": float(np.nanmedian(frame_fwhm)),
+        "median_fwhm": float(np.median(valid_fwhm)) if valid_fwhm.size else None,
         "fwhm_span": fwhm_span,
         "transparency_span": float(np.nanmax(transparency) - np.nanmin(transparency)),
         "scatter_floor": scatter_floor,

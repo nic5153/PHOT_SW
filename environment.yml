@@ -1,0 +1,21 @@
+# Conda environment for NEON Astro Console (mirrors pyproject.toml).
+#   conda env create -f environment.yml
+#   conda activate neon-astro
+#   scripts\start.cmd          (or scripts/start_wsl.sh under WSL)
+name: neon-astro
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.10
+  # core (project.dependencies)
+  - astropy>=5.3
+  - numpy>=1.24
+  - pillow>=9.0
+  - scipy>=1.10
+  - matplotlib>=3.7
+  - python-dateutil>=2.8.2
+  # optional extras (project.optional-dependencies); remove any you do not need
+  - photutils>=1.9   # psf
+  - pytest>=7.4      # dev
+  - boto3>=1.36      # cloud (Cloudflare R2 survey receiver)
+  - pip

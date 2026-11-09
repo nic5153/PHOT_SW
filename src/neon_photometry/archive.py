@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -9,6 +10,21 @@ from pathlib import Path
 
 Log = Callable[[str], None]
 Progress = Callable[[float], None]
+
+
+def _copy_file(source: Path, destination: Path) -> None:
+    """Copy contents and timestamps, tolerating mounts that refuse chmod.
+
+    shutil.copy2 also copies permission bits; Windows drives mounted in WSL
+    reject that with "Operation not permitted". The modification time is what
+    incremental sync compares, so keep it even when the mode cannot be set.
+    """
+    shutil.copyfile(source, destination)
+    try:
+        shutil.copystat(source, destination)
+    except PermissionError:
+        stat = source.stat()
+        os.utime(destination, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
 
 def _copy_required(source: Path, destination: Path) -> bool:
@@ -54,7 +70,7 @@ def sync_tree_to_archive(
         destination = archive_dir / source.relative_to(source_dir)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if _copy_required(source, destination):
-            shutil.copy2(source, destination)
+            _copy_file(source, destination)
             copied_files += 1
             copied_bytes += source.stat().st_size
         else:

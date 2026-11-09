@@ -50,6 +50,7 @@ def _config_for_linux(config: PipelineConfig) -> dict[str, Any]:
     return {
         "darks": [_wsl_path(path) for path in config.darks],
         "flats": [_wsl_path(path) for path in config.flats],
+        "dark_flats": [_wsl_path(path) for path in config.dark_flats],
         "lights": [_wsl_path(path) for path in config.lights],
         "output_dir": _wsl_path(config.output_dir),
         "target": asdict(config.target),
@@ -64,6 +65,8 @@ def _config_for_linux(config: PipelineConfig) -> dict[str, Any]:
         "save_intermediates": config.save_intermediates,
         "generate_diagnostics": config.generate_diagnostics,
         "workflow_mode": config.workflow_mode,
+        "detrend_method": config.detrend_method,
+        "detrend_polynomial_degree": config.detrend_polynomial_degree,
     }
 
 

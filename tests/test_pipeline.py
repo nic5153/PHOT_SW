@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -74,7 +75,7 @@ class PipelineTest(unittest.TestCase):
             self._add_star(image, 42.3, 52.7, target_flux, 1.7)
             self._add_star(image, 72.4, 31.6, 82000.0 + index * 500.0, 1.8)
             path = aligned_dir / f"aligned_{index:02d}_{filter_name}.fits"
-            fits.PrimaryHDU(image, header=fits.Header({"FILTER": filter_name})).writeto(path)
+            fits.PrimaryHDU(image, header=fits.Header({"FILTER": filter_name, "CTYPE1":"RA---TAN", "CTYPE2":"DEC--TAN", "CRPIX1":12., "CRPIX2":10., "CRVAL1":330., "CRVAL2":12., "CDELT1":-.001, "CDELT2":.001})).writeto(path)
             paths.append(path)
         return paths
 
@@ -88,6 +89,16 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(infer_frame_type(Path("Darks") / "0001.fits", header), "dark")
         self.assertEqual(infer_frame_type(Path("Flats") / "L" / "0002.fits", header), "flat")
         self.assertEqual(infer_frame_type(Path("Lights") / "0003.fits", header), "light")
+
+    def test_frame_type_ignores_calibration_words_inside_unrelated_folder_names(self) -> None:
+        light = fits.Header({"IMAGETYP": "Light Frame"})
+        self.assertEqual(infer_frame_type(Path("DarkSkySite") / "M31" / "0001.fits", light), "light")
+        self.assertEqual(infer_frame_type(Path("Flatiron") / "Lights" / "0002.fits", light), "light")
+        # APT writes dark flats as "Flat Frame"; the folder distinguishes them.
+        flat = fits.Header({"IMAGETYP": "Flat Frame"})
+        self.assertEqual(infer_frame_type(Path("Dark Flats") / "B" / "0.0071s" / "F_B_1.fit", flat), "dark_flat")
+        self.assertEqual(infer_frame_type(Path("Flats") / "B" / "0.0071s" / "F_B_1.fit", flat), "flat")
+        self.assertEqual(infer_frame_type(Path("Bias_Frames") / "b1.fit", fits.Header()), "bias")
 
     def test_residual_heatmap_centers_zero_on_neutral_color(self) -> None:
         heatmap = _heatmap(
@@ -251,6 +262,7 @@ class PipelineTest(unittest.TestCase):
                 "background_level_outlier",
                 "low_source_count",
                 "poor_focus",
+                "cloud_suspected",
             ],
         )
 
@@ -356,7 +368,8 @@ class PipelineTest(unittest.TestCase):
             self.assertIn("#SBATCH --cpus-per-task=6", batch["script"])
             self.assertIn("#SBATCH --mem=12G", batch["script"])
             self.assertIn("python -m neon_photometry run", batch["script"])
-            self.assertIn("/mnt/", batch["linux_script_path"])
+            # Windows paths are translated for WSL; on Linux they are already POSIX.
+            self.assertTrue(batch["linux_script_path"].startswith("/mnt/" if os.name == "nt" else "/"))
 
     def test_staged_calibration_rms_scout_and_aligned_photometry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -446,7 +459,7 @@ class PipelineTest(unittest.TestCase):
             assert result["rms_confirmation"] is not None
             self.assertIn(
                 result["rms_confirmation"]["evidence_level"],
-                {"weak", "moderate", "strong"},
+                {"diagnostic_only"},
             )
             self.assertIsNotNone(result["rms_confirmation"]["target_rms"])
             self.assertTrue(
@@ -792,7 +805,8 @@ class PipelineTest(unittest.TestCase):
         rms = create_rms_map(images, stack)
         candidates, _ = vet_variable_sources(images, stack, rms)
         variable = min(candidates, key=lambda item: abs(item["x"] - 116.0) + abs(item["y"] - 39.0))
-        self.assertEqual(variable["status"], "likely_variable")
+        self.assertEqual(variable["status"], "review")
+        self.assertIn("small_comparison_ensemble", variable["flags"])
         focus_sources = [
             item
             for item in candidates
@@ -842,6 +856,7 @@ class PipelineTest(unittest.TestCase):
                 fits.PrimaryHDU(image).writeto(path)
                 paths.append(path)
             existing_metrics = {
+                "quality_version": 2,
                 "background_median": 700.0,
                 "background_std": 2.0,
                 "detected_sources": 0,
@@ -975,7 +990,7 @@ class PipelineTest(unittest.TestCase):
                         + frame_index
                     ).astype(np.float32)
                     path = aligned_dir / f"{filter_name}_{frame_index}.fits"
-                    fits.PrimaryHDU(image, header=fits.Header({"FILTER": filter_name})).writeto(path)
+                    fits.PrimaryHDU(image, header=fits.Header({"FILTER": filter_name, "CTYPE1":"RA---TAN", "CTYPE2":"DEC--TAN", "CRPIX1":12., "CRPIX2":10., "CRVAL1":330., "CRVAL2":12., "CDELT1":-.001, "CDELT2":.001})).writeto(path)
                     products.append(
                         {
                             "aligned": str(path.resolve()),

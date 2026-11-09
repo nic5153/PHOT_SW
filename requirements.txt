@@ -2,3 +2,5 @@ astropy>=5.3
 numpy>=1.24
 Pillow>=9.0
 scipy>=1.10
+matplotlib>=3.7
+python-dateutil>=2.8.2

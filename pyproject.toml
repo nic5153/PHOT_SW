@@ -13,11 +13,14 @@ dependencies = [
   "numpy>=1.24",
   "Pillow>=9.0",
   "scipy>=1.10",
+  "matplotlib>=3.7",
+  "python-dateutil>=2.8.2",
 ]
 
 [project.optional-dependencies]
 psf = ["photutils>=1.9"]
 dev = ["pytest>=7.4"]
+cloud = ["boto3>=1.36"]
 
 [project.scripts]
 neon-astro = "neon_photometry.cli:main"

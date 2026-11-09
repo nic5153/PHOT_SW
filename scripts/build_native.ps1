@@ -10,6 +10,13 @@ if (Test-Path $vswhere) {
     $visualStudio = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 }
 
+if (-not $visualStudio) {
+    # VS Code is an editor, not a compiler; the C++ build needs the MSVC toolchain.
+    throw ("Visual Studio C++ Build Tools were not found (VS Code alone is not enough). Install them with:`n" +
+           "  winget install --id Microsoft.VisualStudio.2022.BuildTools --override `"--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended`"`n" +
+           "then open a new terminal and run this script again.")
+}
+
 $cmake = Get-Command cmake -ErrorAction SilentlyContinue
 if ($cmake) {
     $cmakeExe = $cmake.Source

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -17,10 +18,17 @@ class NativeCore:
     def __init__(self) -> None:
         self.library_path: Path | None = None
         self._lib: ctypes.CDLL | None = None
+        self.load_error: str | None = None
         for candidate in self._candidate_paths():
             if candidate.exists():
-                self._load(candidate)
-                break
+                try:
+                    self._load(candidate)
+                    break
+                except (OSError, AttributeError) as exc:
+                    # A library built for another platform (e.g. the WSL .so
+                    # seen from Windows) must not stop the Python fallback.
+                    self._lib = None
+                    self.load_error = f"{candidate.name}: {exc}"
 
     @property
     def accelerated(self) -> bool:
@@ -29,12 +37,10 @@ class NativeCore:
     def _candidate_paths(self) -> list[Path]:
         env_path = os.environ.get("NEON_ASTRO_NATIVE")
         root = Path(__file__).resolve().parents[2]
-        candidates = [
-            root / "native" / "neon_photometry_core.dll",
-            root / "native" / "libneon_photometry_core.so",
-            root / "native" / "libneon_photometry_core.dylib",
-        ]
-        return ([Path(env_path)] if env_path else []) + candidates
+        # Windows and WSL share this folder, so only try this platform's library.
+        name = {"win32": "neon_photometry_core.dll", "darwin": "libneon_photometry_core.dylib"}.get(
+            sys.platform, "libneon_photometry_core.so")
+        return ([Path(env_path)] if env_path else []) + [root / "native" / name]
 
     def _load(self, path: Path) -> None:
         library = ctypes.CDLL(str(path))
@@ -169,7 +175,25 @@ class NativeCore:
         annulus_inner: float,
         annulus_outer: float,
     ) -> tuple[float, float]:
+        if not np.isfinite([x, y, aperture_radius, annulus_inner, annulus_outer]).all():
+            return np.nan, np.nan
         data_f32 = np.ascontiguousarray(data, dtype=np.float32)
+        # Missing detector coverage is not zero flux. Guard both implementations
+        # before a clipped aperture or an empty sky annulus can bias a light curve.
+        radius = int(np.ceil(annulus_outer))
+        x_center, y_center = int(round(x)), int(round(y))
+        y0, y1 = max(0, y_center-radius), min(data_f32.shape[0], y_center+radius+1)
+        x0, x1 = max(0, x_center-radius), min(data_f32.shape[1], x_center+radius+1)
+        if y1 <= y0 or x1 <= x0 or x-aperture_radius < 0 or y-aperture_radius < 0 or x+aperture_radius >= data_f32.shape[1] or y+aperture_radius >= data_f32.shape[0]:
+            return np.nan, np.nan
+        cutout = data_f32[y0:y1, x0:x1]
+        yy, xx = np.indices(cutout.shape)
+        distance_squared = (xx+x0-x)**2+(yy+y0-y)**2
+        aperture_pixels = distance_squared <= aperture_radius**2
+        sky_pixels = (distance_squared >= annulus_inner**2) & (distance_squared <= annulus_outer**2)
+        finite = np.isfinite(cutout)
+        if not aperture_pixels.any() or not np.all(finite[aperture_pixels]) or np.count_nonzero(finite & sky_pixels) < max(8, int(.7*np.pi*(annulus_outer**2-annulus_inner**2))):
+            return np.nan, np.nan
         if self._lib is not None and hasattr(
             self._lib, "neon_aperture_photometry_f32"
         ):
@@ -214,7 +238,17 @@ class NativeCore:
         y: float,
         radius: int = 6,
     ) -> float:
+        if not np.isfinite([x, y]).all():
+            return np.nan
         data_f32 = np.ascontiguousarray(data, dtype=np.float32)
+        x_center, y_center = int(round(x)), int(round(y))
+        y0, y1 = max(0, y_center-radius), min(data_f32.shape[0], y_center+radius+1)
+        x0, x1 = max(0, x_center-radius), min(data_f32.shape[1], x_center+radius+1)
+        if y1 <= y0 or x1 <= x0:
+            return np.nan
+        cutout = data_f32[y0:y1, x0:x1]
+        if np.count_nonzero(np.isfinite(cutout)) < max(25, int(.8*(2*radius+1)**2)):
+            return np.nan
         if self._lib is not None and hasattr(self._lib, "neon_source_fwhm_f32"):
             pointer_f32 = ctypes.POINTER(ctypes.c_float)
             return float(
