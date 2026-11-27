@@ -543,7 +543,7 @@ async function exportBatch(submit = false) {
     if (!config.output_dir) throw new Error("Set an output directory.");
     rememberPaths();
     setChip("batch-chip", submit ? "SUBMITTING" : "EXPORTING");
-    $("batch-status").textContent = submit ? "Submitting the generated job through WSL sbatch..." : "Generating WSL-compatible batch artifacts...";
+    $("batch-status").textContent = submit ? "Submitting the generated job with sbatch..." : "Generating Slurm batch artifacts...";
     const path = submit ? "/api/batch/submit" : "/api/batch/export";
     const payload = await request(path, { method: "POST", body: JSON.stringify({ config, slurm: slurmPayload() }) });
     $("batch-preview").textContent = payload.script;
@@ -1676,7 +1676,7 @@ async function loadDiagnostics(refresh = false) {
       const db = solver.astap_database || {};
       rows.push(diagnosticRow(db.found ? "good" : "warn", "ASTAP star database",
         db.found ? `${db.files} file(s) · ${db.families.join(", ").toUpperCase()}` : "No *.1476 / *.290 files",
-        db.found ? db.folder : `Install a star database (e.g. D50 or D05) next to astap.exe in ${db.folder}.`));
+        db.found ? db.folder : `Install a star database (e.g. D50 or D05) next to ASTAP in ${db.folder}.`));
     }
     rows.push(diagnosticRow("info", "Environment", report.platform.wsl ? "WSL (Linux under Windows)" : `${report.platform.system} ${report.platform.release}`,
       report.platform.wsl ? "Windows ASTAP installs are found under /mnt/c." : ""));

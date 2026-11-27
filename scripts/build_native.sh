@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the optional C++ accelerator for Linux/WSL (native/libneon_photometry_core.so).
-# The Windows build_native.cmd produces a .dll, which a WSL server cannot load.
+# Build the optional C++ accelerator for Linux or WSL (native/libneon_photometry_core.so).
+# The Windows build_native.cmd produces a .dll, which a Linux server cannot load.
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

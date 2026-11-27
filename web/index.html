@@ -867,7 +867,7 @@
           <section id="batch" class="panel batch-panel">
             <div class="panel-header">
               <div>
-                <p class="eyebrow">WSL / Slurm control deck</p>
+                <p class="eyebrow">Slurm control deck</p>
                 <h2>Cluster batch execution</h2>
               </div>
               <span id="batch-chip" class="chip">NOT EXPORTED</span>
@@ -883,9 +883,9 @@
                 </div>
                 <div class="batch-actions">
                   <button id="batch-export" class="button secondary" type="button">Export Slurm job</button>
-                  <button id="batch-submit" class="button primary" type="button">Submit via WSL</button>
+                  <button id="batch-submit" class="button primary" type="button">Submit to Slurm</button>
                 </div>
-                <p id="batch-status" class="batch-status">Prepare a WSL-compatible JSON manifest and sbatch file from this pipeline configuration.</p>
+                <p id="batch-status" class="batch-status">Prepare a Linux JSON manifest and sbatch file from this pipeline configuration (paths are translated when the console runs on Windows).</p>
               </div>
               <pre id="batch-preview"># Slurm script preview will appear here.</pre>
             </div>

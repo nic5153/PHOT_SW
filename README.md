@@ -9,7 +9,20 @@ accelerate calibration and aperture summing later, but it is not required.
 
 ## Quick Start
 
-From PowerShell or Command Prompt:
+On Linux (Pop!_OS, Ubuntu and similar), from a terminal in the project folder:
+
+```bash
+conda env create -f environment.yml   # once; or reuse any Python with numpy, scipy and astropy
+./scripts/start.sh
+```
+
+`start.sh` picks the first Python that can import numpy, scipy and astropy
+(the active conda environment, `neon-astro`, `dsp`, the base Anaconda or
+Miniconda install, then the system `python3`); set `NEON_PYTHON` to choose one.
+It opens the desktop's default browser; add `--no-browser` to skip that, or
+`--port 8766` to use another port. Stop the server with Ctrl+C.
+
+On Windows, from PowerShell or Command Prompt:
 
 ```bat
 .\scripts\start.cmd
@@ -142,10 +155,14 @@ in-memory row-block size from currently available RAM, capped at 512 MB.
 ## WCS Solving
 
 Existing celestial WCS headers are preserved automatically. For FITS files
-without WCS, the workflow invokes ASTAP (found on `PATH` or in its default
-`C:\Program Files\astap` install, including when the workstation itself runs
-under WSL) or a local [astrometry.net](https://astrometry.net/) `solve-field`.
-On Windows it also detects `solve-field` in the default WSL distribution; set
+without WCS, the workflow invokes ASTAP or a local
+[astrometry.net](https://astrometry.net/) `solve-field`. ASTAP is found on
+`PATH` (`astap`, `astap_cli` or `astap.exe`) or in its default install: the
+Linux `.deb` packages put the program and the star databases in `/opt/astap`,
+and on Windows it is `C:\Program Files\astap` (also used when the workstation
+runs under WSL). On Linux, `sudo apt install astrometry.net` provides
+`solve-field` (it also needs index files). On Windows the workstation also
+detects `solve-field` in the default WSL distribution; set
 `NEON_ASTRO_WSL_DISTRO` to use another. If no solver is found, processing
 continues with pixel coordinates and the log says so; enable **Verbose log** to
 see each solver command, its exit code and output. The staged workflow measures the
@@ -242,7 +259,8 @@ short baselines are flagged, and a depth far from the catalogue value is called
 out. Products: `analysis/transit_fit.png`, `transit_fit.json` and
 `transit_fit_detrended.csv`.
 
-Run the baseline integration test:
+Run the test suite (`./scripts/run_tests.sh` on Linux, which uses the same
+Python as `start.sh`):
 
 ```bat
 .\scripts\run_tests.cmd
@@ -323,13 +341,15 @@ every visit and writes recovery to `tables/injections.csv` for completeness
 (nova-rate) estimates. `provenance.json` records the software commit, package
 versions, configuration, calibration inputs, references and methods.
 
-## WSL And Slurm
+## Linux, WSL And Slurm
 
-For WSL, use the shell launchers:
+The shell launchers run the workstation natively on Linux and also under WSL
+(`start_wsl.sh` remains as an alias of `start.sh`):
 
 ```bash
-./scripts/start_wsl.sh
+./scripts/start.sh
 ./scripts/run_tests.sh
+./scripts/build_native.sh   # optional C++ accelerator
 ```
 
 For batch execution, copy `config/example.pipeline.json`, update the FITS paths
@@ -339,11 +359,12 @@ and source positions, then submit the JSON-configured pipeline:
 sbatch scripts/run_pipeline.sbatch /absolute/path/to/pipeline.json
 ```
 
-The workstation UI also includes a **WSL / Slurm Control Deck**. After scanning
+The workstation UI also includes a **Slurm Control Deck**. After scanning
 the FITS run and setting the source positions, use **Export Slurm Job** to
-generate a WSL-compatible JSON manifest and `sbatch` file in the output
-directory. **Submit via WSL** performs the same export and invokes `wsl sbatch`
-explicitly from the UI.
+generate a JSON manifest and `sbatch` file in the output directory.
+**Submit to Slurm** performs the same export and runs `sbatch`; on Linux it is
+called directly, and on Windows through `wsl sbatch` with the paths translated
+to `/mnt/<drive>/...`.
 
 ## Optional C++ Acceleration
 
@@ -351,6 +372,12 @@ The Python implementation runs independently. The optional native library
 accelerates light calibration, cropped aperture-plus-annulus photometry, and
 the repeated local FWHM measurements used by frame-quality review and the RMS
 scout.
+
+On Linux (`sudo apt install build-essential cmake` first):
+
+```bash
+./scripts/build_native.sh
+```
 
 On Windows with Visual Studio C++ Build Tools and a Windows SDK installed:
 

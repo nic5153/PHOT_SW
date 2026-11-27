@@ -30,6 +30,24 @@ WSL_ASTAP_LOCATIONS = [
     Path("/mnt/c/Program Files (x86)/astap/astap.exe"),
     Path("/mnt/c/ASTAP/astap.exe"),
 ]
+# The ASTAP .deb installs the program and star databases in /opt/astap; the
+# command-line build is astap_cli.
+LINUX_ASTAP_HOME = Path("/opt/astap")
+LINUX_ASTAP_LOCATIONS = [
+    LINUX_ASTAP_HOME / "astap_cli",
+    LINUX_ASTAP_HOME / "astap",
+    Path("/usr/local/bin/astap_cli"),
+    Path("/usr/local/bin/astap"),
+]
+ASTAP_NAMES = {"astap", "astap.exe", "astap_cli", "astap_cli.exe"}
+
+
+def _astap_locations() -> list[Path]:
+    if running_under_wsl():
+        return WSL_ASTAP_LOCATIONS + LINUX_ASTAP_LOCATIONS
+    if platform.system() == "Windows":
+        return ASTAP_LOCATIONS
+    return LINUX_ASTAP_LOCATIONS
 
 
 def _quiet(_message: str) -> None:
@@ -60,20 +78,20 @@ def _tail(text: str, lines: int = 6) -> str:
 def find_plate_solver(preferred: str = "auto", detail: Log = _quiet) -> tuple[str, str] | None:
     """Return solver kind and executable path for ASTAP or astrometry.net."""
     requested = preferred.strip()
-    if requested and requested.lower() not in {"auto", "solve-field", "astap", "astap.exe"}:
+    if requested and requested.lower() not in {"auto", "solve-field"} | ASTAP_NAMES:
         executable = shutil.which(requested)
         if executable:
-            kind = "astap" if Path(executable).name.lower() in {"astap.exe", "astap_cli.exe", "astap"} else "solve-field"
+            kind = "astap" if Path(executable).name.lower() in ASTAP_NAMES else "solve-field"
             detail(f"plate solver: using configured {kind} executable {executable}")
             return kind, executable
         detail(f"plate solver: configured executable {requested!r} was not found; trying auto-detection")
         requested = "auto"
-    if requested.lower() in {"auto", "astap", "astap.exe"}:
-        executable = shutil.which("astap.exe") or shutil.which("astap")
+    if requested.lower() in {"auto"} | ASTAP_NAMES:
+        executable = next(filter(None, (shutil.which(name) for name in ("astap.exe", "astap_cli", "astap"))), None)
         if executable:
             detail(f"plate solver: found ASTAP on PATH: {executable}")
             return "astap", executable
-        locations = WSL_ASTAP_LOCATIONS if running_under_wsl() else ASTAP_LOCATIONS
+        locations = _astap_locations()
         for location in locations:
             if location.exists():
                 detail(f"plate solver: found ASTAP at {location}")
@@ -404,8 +422,10 @@ def ensure_wcs(
         return header
     solver = find_plate_solver(executable, detail)
     if not solver:
-        log("WCS unavailable: no plate solver found. Install ASTAP (Windows, also used from WSL) "
-            "or astrometry.net solve-field, or enter the solver path in the workstation")
+        hint = ("ASTAP (Windows, also used from WSL) or astrometry.net solve-field"
+                if platform.system() == "Windows" or running_under_wsl()
+                else "ASTAP (the .deb installs /opt/astap) or astrometry.net (sudo apt install astrometry.net)")
+        log(f"WCS unavailable: no plate solver found. Install {hint}, or enter the solver path in the workstation")
         return header
     kind, solver_path = solver
     if kind == "astap":

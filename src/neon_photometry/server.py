@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import traceback
@@ -39,7 +40,7 @@ from .demo import create_demo_dataset, create_sample_dataset
 from .fitsio import discover_fits, header_has_wcs_hint, observation_jd
 from .models import CalibrationConfig, PipelineConfig
 from .native import native_core
-from .wcs_solver import find_plate_solver, running_under_wsl
+from .wcs_solver import LINUX_ASTAP_HOME, find_plate_solver, running_under_wsl
 from .pipeline import run_aligned_photometry, run_pipeline
 from .preprocessing import (
     _load_calibration_manifest,
@@ -489,11 +490,19 @@ _DIAGNOSTIC_CACHE: dict[str, Any] = {}
 
 
 def _astap_database(executable: str) -> dict[str, Any]:
-    folder = Path(executable).parent
-    try:
-        files = [item.name for pattern in ("*.1476", "*.290") for item in folder.glob(pattern)]
-    except OSError:
-        files = []
+    # On Linux /usr/bin/astap links to /opt/astap, where the .deb star databases install.
+    folders = [Path(executable).resolve().parent]
+    if platform.system() == "Linux" and LINUX_ASTAP_HOME not in folders:
+        folders.append(LINUX_ASTAP_HOME)
+    folder, files = folders[0], []
+    for candidate in folders:
+        try:
+            found = [item.name for pattern in ("*.1476", "*.290") for item in candidate.glob(pattern)]
+        except OSError:
+            found = []
+        if found:
+            folder, files = candidate, found
+            break
     families = sorted({name.split("_")[0].lower() for name in files})
     return {"folder": str(folder), "files": len(files), "families": families, "found": bool(files)}
 
@@ -1157,12 +1166,47 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
 
+def _open_browser(address: str) -> bool:
+    """Open the workstation in the desktop's default browser.
+
+    On a Linux desktop the browser is started through GIO or xdg-open with its
+    output discarded: xdg-open's fallbacks and the browser's GPU drivers
+    otherwise print errors into the server's terminal.
+    """
+    if platform.system() == "Linux" and not running_under_wsl():
+        if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+            return False
+        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if shutil.which("gio"):
+            try:
+                if subprocess.run(["gio", "open", address], timeout=15, check=False, **quiet).returncode == 0:
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if shutil.which("xdg-open"):
+            try:
+                subprocess.Popen(["xdg-open", address], start_new_session=True, **quiet)
+                return True
+            except OSError:
+                pass
+        return False
+    try:
+        return webbrowser.open(address)
+    except webbrowser.Error:
+        return False
+
+
+def _open_browser_or_hint(address: str) -> None:
+    if not _open_browser(address):
+        print(f"Open {address} in your browser")
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
     address = f"http://{host}:{port}"
     server = ThreadingHTTPServer((host, port), RequestHandler)
     print(f"NEON Astro Console listening on {address}")
     if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(address)).start()
+        threading.Timer(0.6, _open_browser_or_hint, args=(address,)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

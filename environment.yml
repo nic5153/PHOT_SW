@@ -1,7 +1,7 @@
 # Conda environment for NEON Astro Console (mirrors pyproject.toml).
 #   conda env create -f environment.yml
 #   conda activate neon-astro
-#   scripts\start.cmd          (or scripts/start_wsl.sh under WSL)
+#   ./scripts/start.sh         (Linux or WSL; scripts\start.cmd on Windows)
 name: neon-astro
 channels:
   - conda-forge
