@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from neon_photometry.imaging import complete_rgb_channels, flatten_background, write_lrgb_preview
+from neon_photometry.imaging import color_mode, complete_rgb_channels, flatten_background, write_lrgb_preview
 
 
 def field(shape=(256, 384), seed=3):
@@ -42,6 +42,23 @@ class ColorFallbackTest(unittest.TestCase):
         self.assertGreater(float(synthetic[128, 190]), 0.6 * 400)  # nebula is red
         self.assertLess(float(np.median(synthetic[:, :40])), 12.0)  # sky within ~3 sigma of zero (noise clipped at 0)
         self.assertGreaterEqual(float(np.min(synthetic)), 0.0)
+
+    def test_synthetic_green_when_g_is_missing(self):
+        # Frames recorded as "G" that were really red, swapped to R: L, R and B but no G.
+        channels, nebula = field()
+        lrb = {key: channels[key] for key in ("L", "R", "B")}
+        completed, note = complete_rgb_channels(lrb, "synthetic")
+        self.assertTrue(note.startswith("SYNTHETIC green = L - R - B"))
+        self.assertEqual(color_mode(note), "synthetic_g")
+        self.assertIs(completed["R"], lrb["R"])  # the real channels pass through
+        green = completed["G"]
+        self.assertGreater(float(green[128, 190]), 0.6 * 0.15 * 400)  # the nebula's green share
+        self.assertLess(float(green[128, 190]), 2.0 * 0.15 * 400)  # ... not its red
+        self.assertLess(float(np.median(green[:, :40])), 12.0)
+        self.assertGreaterEqual(float(np.min(green)), 0.0)
+        # Two channels missing cannot come from L alone.
+        _, note = complete_rgb_channels({"L": channels["L"], "R": channels["R"]}, "synthetic")
+        self.assertIsNone(note)
 
     def test_bicolor_without_luminance_and_true_color_passthrough(self):
         channels, _ = field()

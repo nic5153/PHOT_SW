@@ -24,6 +24,9 @@ from astropy.io import fits
 
 from . import __version__
 from .stretch import preview_payload, registration_crops, render_artistic, zoom_crop
+from .watermark import watermark_preview
+from .calibration_inspect import load_report as load_calibration_inspection, run_calibration_inspection
+from .dso_processing import process_reviewed_image
 from .variability_noise import refresh_noise_products
 from .quality_ai import train_reviewed_quality
 from .catalogs import sky_position, star_position
@@ -38,7 +41,7 @@ from .survey_watch import SurveyWatcher, watch_config
 from .batch import prepare_slurm_job, submit_slurm_job
 from .demo import create_demo_dataset, create_sample_dataset
 from .fitsio import discover_fits, header_has_wcs_hint, observation_jd
-from .models import CalibrationConfig, PipelineConfig
+from .models import CalibrationConfig, PipelineConfig, observing_night_text
 from .native import native_core
 from .wcs_solver import LINUX_ASTAP_HOME, find_plate_solver, running_under_wsl
 from .pipeline import run_aligned_photometry, run_pipeline
@@ -70,6 +73,7 @@ STATIC_FILES = {
     "/survey.js": ("survey.js", "text/javascript; charset=utf-8"),
     "/epoch_survey.js": ("epoch_survey.js", "text/javascript; charset=utf-8"),
     "/zoom.js": ("zoom.js", "text/javascript; charset=utf-8"),
+    "/calib_inspect.js": ("calib_inspect.js", "text/javascript; charset=utf-8"),
 }
 
 
@@ -233,6 +237,13 @@ class Application:
 APP = Application()
 
 
+def _flat_map_options(body: dict[str, Any]) -> dict[str, Any]:
+    """The flat filter-label options of a calibration request (see CalibrationConfig)."""
+    return {"flat_filter_map": str(body.get("flat_filter_map") or "labelled").strip().lower(),
+            "flat_map_from": observing_night_text(body.get("flat_map_from")),
+            "flat_map_until": observing_night_text(body.get("flat_map_until"))}
+
+
 def _run_survey(config, log, progress):
     from .survey import run_survey
     return run_survey(config, log, progress)
@@ -246,7 +257,8 @@ def _survey_reference(config, log, progress):
     config = dict(config)
     reviewed = config.pop('reviewed_paths')
     if config.get('auto_calibration', True):
-        frames = discover_fits(Path(config['input_dir']), exclude_roots=[config['output_dir']], exclude_generated=True)
+        frames = discover_fits(Path(config['input_dir']), exclude_roots=[config['output_dir']], exclude_generated=True,
+                               include_archives=False)
         for frame_type, key in [('dark', 'darks'), ('flat', 'flats'), ('dark_flat', 'dark_flats')]:
             config[key] = [f.path for f in frames if f.frame_type == frame_type]
     result = build_reference(config, reviewed, log, progress)
@@ -791,6 +803,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(APP.snapshot())
         elif route == "/api/artifact":
             self._serve_artifact()
+        elif route == "/api/calibration-inspect":
+            output_dir = query.get("output_dir", [""])[0].strip()
+            self._send_json({"report": load_calibration_inspection(Path(output_dir)) if output_dir else None})
         elif route == "/api/live-products":
             query = parse_qs(urlparse(self.path).query)
             output_dir = Path(query.get("output_dir", [""])[0])
@@ -931,6 +946,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                     {"accepted": accepted},
                     HTTPStatus.ACCEPTED if accepted else HTTPStatus.CONFLICT,
                 )
+            elif route == "/api/calibration-inspect":
+                if not str(body.get("output_dir", "") or "").strip():
+                    raise ValueError("Choose the output folder first.")
+                self._job_response(APP.start(body, run_calibration_inspection, "Calibration inspection"))
             elif route == "/api/calibrate":
                 accepted = APP.start(
                     CalibrationConfig.from_dict(body),
@@ -962,7 +981,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         dark_offset_shift=bool(body.get("dark_offset_shift", False)),
                         dark_optimization=bool(body.get("dark_optimization", False)),
                         dark_scaling=bool(body.get("dark_scaling", False)),
-                        cosmetic_correction=None if body.get("cosmetic_correction") is None else bool(body.get("cosmetic_correction")),
+                        cosmetic_correction=None if body.get("cosmetic_correction") is None else bool(body.get("cosmetic_correction")), **_flat_map_options(body),
                     )
                     accepted = APP.start(config, runner=run_calibration_pipeline, label="Resume calibration")
                 else:
@@ -986,7 +1005,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                             dark_offset_shift=bool(body.get("dark_offset_shift", False)),
                             dark_optimization=bool(body.get("dark_optimization", False)),
                             dark_scaling=bool(body.get("dark_scaling", False)),
-                            cosmetic_correction=None if body.get("cosmetic_correction") is None else bool(body.get("cosmetic_correction")),
+                            cosmetic_correction=None if body.get("cosmetic_correction") is None else bool(body.get("cosmetic_correction")), **_flat_map_options(body),
                         )
                         accepted = APP.start(config, runner=run_calibration_pipeline, label="Resume calibration")
                     elif isinstance(body.get("root_path"), str) and body["root_path"].strip():
@@ -1015,7 +1034,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 dark_offset_shift=bool(body.get("dark_offset_shift", False)),
                                 dark_optimization=bool(body.get("dark_optimization", False)),
                                 dark_scaling=bool(body.get("dark_scaling", False)),
-                                cosmetic_correction=None if body.get("cosmetic_correction") is None else bool(body.get("cosmetic_correction")),
+                                cosmetic_correction=None if body.get("cosmetic_correction") is None else bool(body.get("cosmetic_correction")), **_flat_map_options(body),
                             )
                             accepted = APP.start(config, runner=run_calibration_pipeline, label="Resume calibration")
                         else:
@@ -1084,6 +1103,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self._job_response(False)
                     return
                 stack_method = body.get("stack_method", "median")
+                stack_options = body.get("stack_options") if isinstance(body.get("stack_options"), dict) else None
                 accepted = APP.start(
                     Path(body["output_dir"]),
                     runner=lambda output_dir, log, progress: rebuild_reviewed_calibration_products(
@@ -1092,6 +1112,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         progress,
                         stack_method=stack_method,
                         background_scout=True,
+                        stack_options=stack_options,
                     ),
                     label="Reference preparation",
                 )
@@ -1138,6 +1159,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(sky_position(body))
             elif route == "/api/render-image":
                 self._send_json(render_artistic(body))
+            elif route == "/api/watermark":
+                self._send_json(watermark_preview(body))
+            elif route == "/api/dso-process":
+                if APP.snapshot()["status"] == "running":
+                    self._send_json({"error": "Another job is running; process the image when it finishes."},
+                                    HTTPStatus.CONFLICT)
+                    return
+                lines: list[str] = []
+                summary = process_reviewed_image(Path(body["output_dir"]), body.get("options") or {}, log=lines.append)
+                self._send_json({**summary, "log": lines})
             elif route == "/api/periodogram":
                 csv_path = Path(body["csv"])
                 method = str(body.get("method", "lomb_scargle"))

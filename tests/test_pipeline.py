@@ -520,15 +520,27 @@ class PipelineTest(unittest.TestCase):
             )
             calibrated = run_calibration_pipeline(calibration, log=lambda _: None)
             self.assertEqual(calibrated["workflow_mode"], "dso")
-            self.assertEqual(set(calibrated["master_flats"]), {"B", "G", "L", "R"})
+            self.assertEqual(set(calibrated["master_flats"]), {"B", "G", "L", "R", "HA"})
+            logs: list[str] = []
             rebuilt = rebuild_reviewed_calibration_products(
                 Path(sample["output_dir"]),
-                log=lambda _: None,
+                log=logs.append,
             )
             self.assertFalse(rebuilt["photometry_enabled"])
             self._assert_valid_preview_image(rebuilt["aligned_stack_preview"])
             self._assert_valid_preview_image(rebuilt["color_products"]["lrgb_preview"])
             self.assertTrue(Path(rebuilt["color_products"]["lrgb_stack"]).exists())
+            color = rebuilt["color_products"]
+            self.assertEqual(set(color["channel_stacks"]), {"L", "R", "G", "B", "HA"})
+            # The sample's short L frames are HDR-merged with the 45 s ones.
+            self.assertEqual([group["exposure"] for group in color["hdr"]["L"]["groups"]], [5.0, 45.0])
+            self.assertEqual(set(calibrated["master_darks"]), {"45", "5"})
+            self.assertEqual(color["color_mode"], "true")
+            self.assertEqual(color["ha_blend"]["continuum"], "R")
+            self.assertTrue(Path(color["ha_blend"]["line"]).exists())
+            self.assertEqual(fits.getheader(color["lrgb_stack"])["HABLEND"], 1.0)
+            self.assertTrue(any("Hα" in line and "added to red, to blue as Hβ" in line and "to luminance" in line
+                                for line in logs))
 
     def test_web_preview_sections_are_wired_for_sample_results(self) -> None:
         root = Path(__file__).resolve().parents[1]

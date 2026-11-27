@@ -123,7 +123,7 @@
                 <span>Science preset</span>
                 <select id="workflow-mode">
                   <option value="exoplanet_transit">Exoplanet transit</option>
-                  <option value="dso">DSO color</option>
+                  <option value="dso">DSO color (LRGB + Hα)</option>
                   <option value="variable_star">Variable star photometry</option>
                 </select>
               </label>
@@ -134,7 +134,7 @@
                 </button>
                 <button class="preset-button" type="button" data-preset="dso">
                   <strong>DSO</strong>
-                  <span>Multi-filter color calibration</span>
+                  <span>LRGB + Hα color imaging</span>
                 </button>
                 <button class="preset-button" type="button" data-preset="variable_star">
                   <strong>Variable star</strong>
@@ -279,7 +279,7 @@
             </div>
             <p id="correction-status" class="correction-status" aria-live="polite"></p>
             <details class="subtle-details" id="mismatch-options">
-              <summary>Mismatch corrections (off by default)</summary>
+              <summary>Mismatch corrections: darks, swapped flat filter labels (off by default)</summary>
               <p class="scout-note">Darks must match the lights' exposure, gain, offset and binning, and calibration stops otherwise. These options correct a mismatch instead, and the log records what was done. Gain and binning mismatches cannot be corrected. Use a new output directory when changing them.</p>
               <div class="toggles toggle-grid">
                 <label title="Darks taken at a different offset: the dark is shifted to the pedestal measured from bias frames or short dark flats at the lights' offset. Hot pixels and the dark-current pattern are kept; the darks' mean dark current becomes a small constant error (removed by photometry's sky annulus)."><input id="dark-offset-shift" type="checkbox" /><span></span> Shift darks to the light offset</label>
@@ -287,6 +287,13 @@
                 <label title="Darks taken at a different exposure or temperature: the bias-subtracted dark is scaled per light. Needs bias frames at the darks' gain and offset."><input id="dark-scaling" type="checkbox" /><span></span> Scale darks for exposure / temperature</label>
                 <label title="Replace pixels in the bad-pixel mask (hot, dead) with a neighbour median. Default: on for DSO imaging, off for photometry, where apertures touching bad pixels are flagged instead.">Cosmetic correction
                   <select id="cosmetic-correction"><option value="auto">Preset default</option><option value="on">On</option><option value="off">Off</option></select></label>
+              </div>
+              <p class="scout-note"><b>Flat filter labels.</b> Each light is flat-fielded with the flats recorded under its filter name. When the filter wheel's slot names were swapped while the flats were taken but not while the lights were (or the other way round), the flats recorded as "Red" were taken through the green filter. Swap them here, optionally only for flats from a range of observing nights. Flats taken the same night as the lights, with the same slot names, already match: keep "As recorded" and use <b>Channels</b> (at stacking) for the colours. The flats' headers are not changed.</p>
+              <div class="form-grid flat-map-grid">
+                <label class="field"><span>Flat filter labels</span>
+                  <select id="flat-filter-map"><option value="labelled">As recorded</option><option value="swap_rg">Swap R ↔ G</option><option value="swap_gb">Swap G ↔ B</option><option value="swap_rb">Swap R ↔ B</option></select></label>
+                <label class="field"><span>Only flats from night <em>blank: all</em></span><input id="flat-map-from" type="date" /></label>
+                <label class="field"><span>to night <em>blank: all</em></span><input id="flat-map-until" type="date" /></label>
               </div>
             </details>
             <details class="subtle-details">
@@ -303,11 +310,49 @@
               <div><span id="imaging-product-label">SCIENCE WORKFLOW</span><strong id="product-imaging">Photometry preset</strong></div>
               <div><span>Archive sync</span><strong id="product-archive">Not configured</strong></div>
             </div>
+            <details id="calib-inspect" class="subtle-details calib-inspect">
+              <summary>Calibration frame inspection · master darks, flats and biases, and every raw calibration frame <span id="calib-inspect-chip" class="chip" hidden></span></summary>
+              <p class="scout-note">Checks the masters (light leaks, amp glow, hot pixels, frame counts; flat dust, vignetting, gradients, pedestal removal) and compares every raw dark, flat, dark flat and bias with the rest of its group. It finds frames that saw light, ran at another temperature or with other settings, and flats that are under- or over-exposed, shadowed or taken through another filter. It uses this run's masters and calibration frames (before a run, the selected ones), only reads them, and writes its report to <code>calibration_qc/</code> in the output folder.</p>
+              <div class="process-actions">
+                <button id="calib-inspect-run" class="button secondary" type="button">Inspect calibration frames</button>
+                <p id="calib-inspect-status" class="scout-note" aria-live="polite"></p>
+              </div>
+              <div id="calib-inspect-results"></div>
+            </details>
             <div id="imaging-preview-panel" class="imaging-preview-panel">
-              <h3>Astrophotography color / mono preview</h3>
-              <img id="imaging-preview" alt="Combined LRGB astrophotography preview" />
+              <div class="imaging-preview-head">
+                <h3>Astrophotography color / mono preview</h3>
+                <label class="field inline-field" id="imaging-view-field" hidden><span>Show</span>
+                  <select id="imaging-view"><option value="processed">Processed image</option><option value="stack">Stacked, unprocessed</option></select></label>
+              </div>
+              <img id="imaging-preview" alt="Combined LRGB / Hα astrophotography preview" />
               <p id="imaging-color-note" class="scout-note" hidden></p>
             </div>
+            <details id="dso-process-panel" class="subtle-details dso-process-panel" open>
+              <summary>Image processing · crop, gradient, colour, Hα, noise, sharpening, stars</summary>
+              <p class="scout-note">Turns the stacks into a finished linear image in <code>imaging/processed/</code>; the stacks are not changed. Stretch, colour balance and export it with the controls above. Settings are saved with the result.</p>
+              <div class="process-grid">
+                <label class="field"><span>Edges</span><select id="proc-crop"><option value="1">Crop to full coverage</option><option value="0">Keep full frame</option></select></label>
+                <label class="field"><span>Background extraction</span><select id="proc-background"><option value="order2">Gradient removal (order 2)</option><option value="plane">Linear gradient only</option><option value="order3">Complex gradient (order 3)</option><option value="mesh">Patchy sky: mesh (star fields, not nebulae)</option><option value="off">Off (sky level only)</option></select></label>
+                <label class="field"><span>Colour calibration</span><select id="proc-color"><option value="gaia">Gaia stars: solar-type white</option><option value="stars">Average star white</option><option value="off">Off</option></select></label>
+                <label class="field"><span>Hα strength <em>blank: build value</em></span><input id="proc-ha" type="number" min="0" max="5" step="0.1" placeholder="build value" /></label>
+                <label class="field" title="Richardson-Lucy with a PSF measured from your stars, applied where there is signal; bright star cores are protected from ringing."><span>Deconvolution <output data-for="proc-deconv">0.00</output></span><input id="proc-deconv" type="range" min="0" max="1" step="0.05" value="0" /></label>
+                <label class="field"><span>Deconvolution iterations</span><input id="proc-deconv-iter" type="number" min="5" max="60" step="1" value="15" /></label>
+                <label class="field"><span>L detail weight <output data-for="proc-lrgb">1.00</output></span><input id="proc-lrgb" type="range" min="0" max="1" step="0.05" value="1" /></label>
+                <label class="field"><span>Noise reduction <output data-for="proc-noise">0.50</output></span><input id="proc-noise" type="range" min="0" max="1" step="0.05" value="0.5" /></label>
+                <label class="field" title="Smooths colour (not detail) in the sky between stars and turns noise-only sky neutral, removing coloured blotches. Stars keep their colour."><span>Colour noise reduction <output data-for="proc-colour-noise">0.50</output></span><input id="proc-colour-noise" type="range" min="0" max="1" step="0.05" value="0.5" /></label>
+                <label class="field"><span>Sharpening <output data-for="proc-sharpen">0.00</output></span><input id="proc-sharpen" type="range" min="0" max="1" step="0.05" value="0" /></label>
+                <label class="field"><span>Green removal (SCNR) <output data-for="proc-scnr">0.00</output></span><input id="proc-scnr" type="range" min="0" max="1" step="0.05" value="0" /></label>
+                <label class="field" title="Separates the stars from a starless image. Noise reduction and sharpening then work on the starless image, and the viewer can stretch the stars on their own."><span>Starless processing</span><select id="proc-starless"><option value="0">Off</option><option value="1">Separate star layer</option></select></label>
+                <label class="field"><span>Star size reduction <output data-for="proc-stars">0.00</output></span><input id="proc-stars" type="range" min="0" max="1" step="0.05" value="0" /></label>
+                <label class="field" title="Weakens star wings and halos (uses the star layer)."><span>Star halo reduction <output data-for="proc-halo">0.00</output></span><input id="proc-halo" type="range" min="0" max="1" step="0.05" value="0" /></label>
+                <label class="field" title="More colour in the stars only (uses the star layer)."><span>Star colour <output data-for="proc-star-colour">0.00</output></span><input id="proc-star-colour" type="range" min="0" max="1" step="0.05" value="0" /></label>
+              </div>
+              <div class="process-actions">
+                <button id="proc-run" class="button primary" type="button">Process image</button>
+                <p id="proc-status" class="scout-note" aria-live="polite"></p>
+              </div>
+            </details>
           </section>
 
           <section id="quality" class="panel quality-panel">
@@ -346,6 +391,29 @@
                   <option value="median">Median</option>
                   <option value="mean">Mean</option>
                   <option value="sigma_clip">Sigma Clip</option>
+                  <option value="winsorized">Weighted winsorized (DSO)</option>
+                </select>
+              </label>
+              <label class="inline-label dso-stack-option" title="Re-maps the calibrated frames onto a finer grid using each frame's registration. Needs dithered frames; recovers resolution from undersampled stars. Slower, and 2x makes images four times larger.">
+                <span>Drizzle</span>
+                <select id="stack-drizzle">
+                  <option value="0">Off</option>
+                  <option value="1">1x (sharper resampling)</option>
+                  <option value="2">2x</option>
+                  <option value="3">3x</option>
+                </select>
+              </label>
+              <label class="inline-label dso-stack-option" title="Drizzle drop size (pixfrac): smaller is sharper but needs more dithered frames to avoid gaps.">
+                <span>Drop size</span>
+                <input id="stack-pixfrac" type="number" min="0.1" max="1" step="0.05" value="0.7" />
+              </label>
+              <label class="inline-label dso-stack-option" title="Which colour channel the frames recorded under each filter name go to. Use a swap when the filter wheel's slot names do not match the filters in it (Image processing checks this against Gaia star colours and says so). The frames' headers are not changed.">
+                <span>Channels</span>
+                <select id="stack-channel-map">
+                  <option value="labelled">As recorded</option>
+                  <option value="swap_rg">Swap R ↔ G</option>
+                  <option value="swap_gb">Swap G ↔ B</option>
+                  <option value="swap_rb">Swap R ↔ B</option>
                 </select>
               </label>
               <button id="finalize-review" class="button primary" type="button" disabled>Prepare reference field</button>
@@ -905,5 +973,6 @@
     <script src="/zoom.js"></script>
     <script src="/survey.js"></script>
     <script src="/epoch_survey.js"></script>
+    <script src="/calib_inspect.js"></script>
   </body>
 </html>

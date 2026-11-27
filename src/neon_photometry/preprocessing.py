@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import threading
@@ -32,7 +33,18 @@ from .calibration import (
     DARK_OPTIMIZE_RANGE,
     FLAT_CALIBRATION_VERSION,
     MASTER_CALIBRATION_VERSION,
+    MODE_LABEL_CARD,
+    MODE_SOURCE_CARD,
+    MODE_SOURCES,
+    CameraMode,
+    camera_mode,
+    frame_header,
+    group_by_mode,
+    match_camera_mode,
+    mode_tags,
+    with_frame_mode,
     _FitsImageLayout,
+    _exposure,
     _fits_image_layout,
     _offset,
     _read_fits_rows,
@@ -48,6 +60,8 @@ from .calibration import (
     dark_scale_factor,
     fit_dark_scale,
     observing_night,
+    find_light_leaked_darks,
+    remove_dark_light,
     scale_master_dark,
     sigma_clipped_mean,
     validate_calibration_metadata,
@@ -57,14 +71,32 @@ from .calibration import (
 from .fitsio import frame_sort_key, header_has_wcs, read_fits, write_fits
 from .imaging import (
     BACKGROUND_MODELS,
+    CHANNEL_MAPS,
     STACK_NORMALIZATION_VERSION,
     COLOR_FALLBACKS,
+    evaluate_background,
+    HA_FILTER,
+    HA_MAX_STRENGTH,
+    HA_STRENGTH,
+    HDR_MODES,
+    HB_PHOTON_RATIO,
+    color_mode,
     complete_rgb_channels,
     compute_stack_normalization,
+    exposure_clusters,
     flatten_background,
+    hdr_combine,
+    hydrogen_alpha_line,
     infer_filter_name,
+    repair_saturated_colour,
+    saturated_mask,
+    settings_mismatches,
     write_lrgb_preview,
 )
+from scipy.ndimage import median_filter
+from .archives import RAW_EXTRACTION_DIR, extracted_inputs, is_member_path
+from .archives import resolve as resolve_archive_path
+from .drizzle import DEFAULT_PIXFRAC, DRIZZLE_SCALES, DrizzleFrame, drizzle_frames, drizzle_header
 from .models import COLOR_PRESETS, CalibrationConfig, normalize_science_preset
 from .native import native_core
 from .wcs_solver import describe_wcs, ensure_wcs, propagate_celestial_wcs, update_fits_celestial_wcs
@@ -457,6 +489,34 @@ def _serialize_calibration_config(config: CalibrationConfig) -> dict[str, object
     }
 
 
+def flat_filter_mapping(config: object) -> tuple[str, dict[str, str], str | None, str | None]:
+    """The flat filter-label map's name, its recorded -> used filter table and its night range."""
+    name = str(getattr(config, "flat_filter_map", "labelled") or "labelled").strip().lower()
+    if name not in CHANNEL_MAPS:
+        raise ValueError(f"Unsupported flat filter labels: {name} (use {', '.join(CHANNEL_MAPS)})")
+    return name, CHANNEL_MAPS[name], getattr(config, "flat_map_from", None) or None, getattr(config, "flat_map_until", None) or None
+
+
+def flat_filter_name(path: Path, header: fits.Header | None, config: object) -> tuple[str, str]:
+    """(filter the flat calibrates, filter it was recorded under).
+
+    A filter wheel whose slot names were swapped while the flats were taken,
+    but not while the lights were, records green flats as "Red" (and so on).
+    ``config.flat_filter_map`` swaps them back, optionally only for flats
+    from observing nights between ``flat_map_from`` and ``flat_map_until``.
+    The flats' own headers are never changed.
+    """
+    recorded = infer_filter_name(path, header)
+    _, mapping, start, end = flat_filter_mapping(config)
+    if recorded not in mapping:
+        return recorded, recorded
+    if start or end:
+        night = observing_night(header)
+        if night is None or (start and night < start) or (end and night > end):
+            return recorded, recorded
+    return mapping[recorded], recorded
+
+
 def _path_filter_name(path: Path) -> str:
     try:
         header = fits.getheader(path)
@@ -475,26 +535,45 @@ def _build_master_flats(
     master_bias: np.ndarray | None = None,
     bias_header: fits.Header | None = None,
     invalid_pixels: list | None = None,
+    dark_paths: list[Path] | None = None,
+    light_darks: list[tuple[np.ndarray, list[Path]]] | None = None,
+    biases: list[tuple[np.ndarray, fits.Header]] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Path]]:
     """Build one master flat per filter and, when flats span nights, per night.
 
     Keys are the filter name (or DEFAULT), with "@<night>" appended only when
     one filter has flats from more than one observing night. A master bias
-    corrects flats that have no matching dark flat or dark.
+    corrects flats that have no matching dark flat or dark. ``dark_paths``
+    are the frames of ``master_dark`` (default: all darks). ``light_darks``
+    and ``biases``, one per camera mode, replace master_dark/dark_paths and
+    master_bias/bias_header as the candidates (create_master_flat).
     """
+    dark_paths = list(config.darks) if dark_paths is None else dark_paths
     if not config.flats:
         path = masters_dir / "master_flat.fits"
         flat = create_master_flat([], master_dark, log)
         write_fits(path, flat, header={"NEONSKIP": True})
         return {"DEFAULT": flat}, {"DEFAULT": path}
     grouped_flats: dict[str, dict[str | None, list[Path]]] = {}
+    recorded_as: dict[Path, str] = {}
+    map_name = flat_filter_mapping(config)[0]
     for path in config.flats:
         try:
             header = fits.getheader(path)
         except OSError:
             header = None
-        grouped_flats.setdefault(infer_filter_name(path, header), {}).setdefault(
-            observing_night(header), []).append(path)
+        used, recorded = flat_filter_name(path, header, config)
+        recorded_as[path] = recorded
+        grouped_flats.setdefault(used, {}).setdefault(observing_night(header), []).append(path)
+    swapped = Counter((recorded_as[path], used) for used, by_night in grouped_flats.items()
+                      for paths in by_night.values() for path in paths if recorded_as[path] != used)
+    if map_name != "labelled":
+        start, end = flat_filter_mapping(config)[2:]
+        nights = (f" from nights {start or 'the first'} to {end or 'the last'}" if start or end else "")
+        log(f"Flat filter labels ({map_name}{nights}): "
+            + ("; ".join(f"{count} flat(s) recorded as {recorded} calibrate {used} lights"
+                         for (recorded, used), count in sorted(swapped.items())) or "no flats matched the swap")
+            + ". The flats' headers are unchanged.")
     use_filter_flats = (
         config.workflow_mode in COLOR_PRESETS
         or len({filter_name for filter_name in grouped_flats if filter_name != "UNKNOWN"}) > 1
@@ -524,10 +603,14 @@ def _build_master_flats(
             else:
                 log(f"Stage 01/05: building {label} master flat from {len(paths)} frame(s)")
                 flat_header = {}
-                master_flat = create_master_flat(paths, master_dark, log, dark_paths=config.darks, provenance=flat_header,
+                master_flat = create_master_flat(paths, master_dark, log, dark_paths=dark_paths, provenance=flat_header,
                                                  dark_flat_paths=config.dark_flats, masters_dir=masters_dir, detail=detail,
                                                  master_bias=master_bias, bias_header=bias_header,
-                                                 invalid_pixels=invalid_pixels)
+                                                 invalid_pixels=invalid_pixels, light_darks=light_darks,
+                                                 biases=biases)
+                # Flat filter labels (labelled, or a swap) and the filter name(s) the flats were recorded under.
+                flat_header["FLATMAP"] = map_name
+                flat_header["FLATFREC"] = ",".join(sorted({recorded_as[path] for path in paths}))
                 write_fits(flat_path, master_flat, header=flat_header)
             master_flats[key] = master_flat
             master_flat_paths[key] = flat_path
@@ -908,17 +991,53 @@ def resolve_stack_options(options: dict[str, object] | None, workflow_mode: str 
         preset = normalize_science_preset(workflow_mode)
     except ValueError:
         preset = None
-    background = str(options.get("background") or ("plane" if preset in COLOR_PRESETS else "offset")).lower()
+    # DSO frames are matched to the reference with a quadratic sky surface:
+    # after a meridian flip the flat-field leftovers and gradients sit
+    # differently on the sky, and a plane leaves steps where frame coverage changes.
+    background = str(options.get("background") or ("quadratic" if preset in COLOR_PRESETS else "offset")).lower()
     if background not in BACKGROUND_MODELS:
         raise ValueError(f"Unsupported stack background model: {background}")
     color_fallback = str(options.get("color_fallback") or "synthetic").lower()
     if color_fallback not in COLOR_FALLBACKS:
         raise ValueError(f"Unsupported color fallback: {color_fallback}")
+    ha_value = options.get("ha_strength")
+    try:
+        ha_strength = HA_STRENGTH if ha_value is None or ha_value == "" else float(ha_value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Hα strength must be a number from 0 to {HA_MAX_STRENGTH:g}") from None
+    if not (np.isfinite(ha_strength) and 0.0 <= ha_strength <= HA_MAX_STRENGTH):
+        raise ValueError(f"Hα strength must be a number from 0 to {HA_MAX_STRENGTH:g}")
+    hdr = str(options.get("hdr") or "auto").lower()
+    if hdr not in HDR_MODES:
+        raise ValueError(f"Unsupported HDR mode: {hdr} (use {' or '.join(HDR_MODES)})")
+    try:
+        drizzle = int(options.get("drizzle") or 0)
+        pixfrac = float(options.get("drizzle_pixfrac") or DEFAULT_PIXFRAC)
+    except (TypeError, ValueError):
+        raise ValueError("Drizzle scale must be 0 (off), 1, 2 or 3 and the drop size from 0.1 to 1") from None
+    if drizzle not in DRIZZLE_SCALES or not 0.1 <= pixfrac <= 1.0:
+        raise ValueError("Drizzle scale must be 0 (off), 1, 2 or 3 and the drop size from 0.1 to 1")
+    balmer_value = options.get("ha_balmer")
+    try:
+        ha_balmer = HB_PHOTON_RATIO if balmer_value is None or balmer_value == "" else float(balmer_value)
+    except (TypeError, ValueError):
+        raise ValueError("The Hβ share must be a number from 0 to 1") from None
+    if not (np.isfinite(ha_balmer) and 0.0 <= ha_balmer <= 1.0):
+        raise ValueError("The Hβ share must be a number from 0 to 1")
+    channel_map = str(options.get("channel_map") or "labelled").lower()
+    if channel_map not in CHANNEL_MAPS:
+        raise ValueError(f"Unsupported channel assignment: {channel_map} (use {', '.join(CHANNEL_MAPS)})")
     return {
         "normalize": bool(options.get("normalize", True)),
         "background": background,
         "fwhm_weighting": bool(options.get("fwhm_weighting", False)),
         "color_fallback": color_fallback,
+        "ha_strength": ha_strength,
+        "ha_balmer": ha_balmer,
+        "hdr": hdr,
+        "drizzle": drizzle,
+        "drizzle_pixfrac": pixfrac,
+        "channel_map": channel_map,
     }
 
 
@@ -944,10 +1063,11 @@ def _combine_stack_block(cube: np.ndarray, method: str, weights: list[float] | N
 def _normalization_rows(entry: dict[str, object], y0: int, y1: int, shape: tuple[int, int]) -> tuple[float, np.ndarray]:
     """Scale and additive background rows for one frame (see imaging._fit_background)."""
     height, width = shape
-    a, b, c = (float(value) for value in entry.get("background_plane") or (entry.get("background_offset", 0.0), 0.0, 0.0))
+    coefficients = entry.get("background_plane") or (entry.get("background_offset", 0.0),)
     u = (np.arange(width, dtype=np.float32) - (width - 1) / 2) / width
     v = (np.arange(y0, y1, dtype=np.float32) - (height - 1) / 2) / height
-    return float(entry.get("scale", 1.0)), (a + b * u[None, :] + c * v[:, None]).astype(np.float32)
+    surface = evaluate_background(coefficients, u[None, :], v[:, None])
+    return float(entry.get("scale", 1.0)), np.broadcast_to(surface, (y1 - y0, width)).astype(np.float32)
 
 
 def _blockwise_stack_and_rms(
@@ -1343,6 +1463,143 @@ def _clear_stack_normalization(products: list[dict[str, object]]) -> None:
             product.pop(name, None)
 
 
+def frame_coverage(paths: list[Path], shape: tuple[int, int], step: int = 8) -> np.ndarray:
+    """Fraction of the frames whose detector covers each pixel of the reference grid.
+
+    Computed from each aligned frame's registration on a coarse grid, without
+    reading pixels. Frames that drift, or turn over at a meridian flip, leave
+    edges seen by fewer frames, where the stack is noisier and carries a
+    different mix of flat-field leftovers.
+    """
+    height, width = shape
+    ys = np.arange(step // 2, height, step, dtype=np.float64)
+    xs = np.arange(step // 2, width, step, dtype=np.float64)
+    grid_x, grid_y = np.meshgrid(xs, ys)
+    count = np.zeros(grid_x.shape, dtype=np.float32)
+    for path in paths:
+        alignment = FrameAlignment.from_header(fits.getheader(path))
+        x, y = alignment.oriented_positions(grid_x, grid_y, shape)
+        count += ((x >= -0.5) & (x <= width - 0.5) & (y >= -0.5) & (y <= height - 0.5)).astype(np.float32)
+    coarse = count / max(len(paths), 1)
+    full = np.repeat(np.repeat(coarse, step, axis=0), step, axis=1)[:height, :width]
+    if full.shape != (height, width):
+        full = np.pad(full, ((0, height - full.shape[0]), (0, width - full.shape[1])), mode="edge")
+    return full.astype(np.float32)
+
+
+def _drizzle_frames(products: list[dict[str, object]], paths: list[Path],
+                    normalization: list[dict[str, object]] | None) -> list[DrizzleFrame]:
+    """Calibrated frame, registration and stack normalization of each aligned light to drizzle."""
+    by_aligned = {path_key(item["aligned"]): item for item in products if item.get("aligned")}
+    frames = []
+    for index, path in enumerate(paths):
+        item = by_aligned.get(path_key(path), {})
+        calibrated = Path(str(item.get("calibrated") or path))
+        if not calibrated.exists():
+            raise ValueError(f"Drizzle needs the calibrated frame {calibrated.name}; run Prepare exposures again")
+        entry = (normalization[index] if normalization else None) or {}
+        plane = entry.get("background_plane") or (0.0, 0.0, 0.0)
+        frames.append(DrizzleFrame(calibrated, FrameAlignment.from_header(fits.getheader(path)),
+                                   float(entry.get("scale", 1.0)), tuple(float(v) for v in plane),
+                                   float(entry.get("stack_weight", 1.0))))
+    return frames
+
+
+def _product_exposure(product: dict[str, object]) -> float | None:
+    """Exposure (s) of a reviewed frame, from the manifest or its aligned header."""
+    try:
+        value = float(product.get("exposure"))
+    except (TypeError, ValueError):
+        try:
+            return _exposure(fits.getheader(product["aligned"]))
+        except (OSError, KeyError):
+            return None
+    return value if np.isfinite(value) and value > 0 else None
+
+
+def _group_exposure(paths: list[Path], normalization: list[dict[str, object]] | None) -> tuple[float | None, object]:
+    """Exposure (s) a filter stack is in, and the camera gain of its frames.
+
+    A normalized stack is scaled to its reference frame, so that frame's
+    exposure applies; otherwise the median exposure of the group.
+    """
+    headers = {path.name: fits.getheader(path) for path in paths}
+    reference = str(normalization[0].get("normalization_reference") or "") if normalization else ""
+    chosen = [headers[reference]] if reference in headers else list(headers.values())
+    seconds = []
+    for header in chosen:
+        try:
+            value = float(header.get("EXPTIME", header.get("EXPOSURE")))
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(value) and value > 0:
+            seconds.append(value)
+    gains = {header.get("GAIN") for header in headers.values()}
+    return (float(np.median(seconds)) if seconds else None), (gains.pop() if len(gains) == 1 else "mixed")
+
+
+def _write_ha_line(
+    path: Path,
+    blend: dict[str, object] | None,
+    reference_header: fits.Header,
+    options: dict[str, object],
+    exposures: dict[str, float | None],
+    gains: dict[str, object],
+    log: Log,
+) -> dict[str, object] | None:
+    """Save the Hα line image the colour viewer adds to red, and log how it was made."""
+    if not blend:
+        path.unlink(missing_ok=True)
+        return None
+    header = reference_header.copy()
+    header["IMAGETYP"] = ("HALINE", "continuum-subtracted Halpha, red-channel ADU")
+    header["HACONT"] = (str(blend["continuum"] or "NONE"), "continuum filter subtracted")
+    if blend["continuum_ratio"] is not None:
+        header["HARATIO"] = (float(blend["continuum_ratio"]), "Halpha/continuum star flux ratio")
+    header["HASCALE"] = (float(blend["red_scale"]), "Halpha ADU to red ADU (exposure ratio)")
+    header["HAREDU"] = (str(blend["red_units"]), "red channel units: R stack, or L for synthetic red")
+    if blend["luminance_scale"] is not None:
+        header["HALSCAL"] = (float(blend["luminance_scale"]), "red ADU to luminance ADU")
+    if blend.get("blue_scale"):
+        header["HABSCAL"] = (float(blend["blue_scale"]), "line to blue ADU: Hbeta/Halpha photons x t_B/t_R")
+    header["HAMASK"] = (int(blend.get("masked_stars") or 0), "stars masked out of the line")
+    header["HASTREN"] = (float(options["ha_strength"]), "default blend strength")
+    header["BUNIT"] = "ADU"
+    write_fits(path, np.asarray(blend["line"], dtype=np.float32), header)
+    continuum, ratio = blend["continuum"], blend["continuum_ratio"]
+    if ratio is not None:
+        how = f"continuum-subtracted with {continuum} (Hα/{continuum} star ratio {ratio:.3f} from {blend['matched_stars']} stars)"
+    else:
+        how = ("not continuum-subtracted (fewer than 5 matched stars)" if continuum else
+               "not continuum-subtracted (no R or L stack)")
+    log(f"DSO color combine: Hα {how}"
+        + (f", {blend['masked_stars']} stars masked out of the line" if blend.get("masked_stars") else "")
+        + "; added to red"
+        + (f", to blue as Hβ ({float(blend['balmer']):g} photons per Hα photon)" if blend.get("blue_scale") else "")
+        + (" and to luminance" if blend["luminance_scale"] is not None else "")
+        + f" at strength {float(options['ha_strength']):g} (adjust live with the Hα slider in the color viewer)")
+    if not blend["exposure_scaled"]:
+        log("WARNING: Hα or red exposure time missing; the Hα line is added in Hα ADU without exposure scaling")
+    red = str(blend["red_units"])
+    if gains.get(HA_FILTER) != gains.get(red):
+        log(f"WARNING: Hα frames were taken at gain {gains.get(HA_FILTER)} and {red} frames at gain {gains.get(red)}; "
+            "the line scaling assumes the same gain, so adjust the Hα strength by eye")
+    return {
+        "strength": float(options["ha_strength"]),
+        "line": str(path.resolve()),
+        "continuum": continuum,
+        "continuum_ratio": ratio,
+        "matched_stars": blend["matched_stars"],
+        "red_units": red,
+        "red_scale": blend["red_scale"],
+        "luminance_scale": blend["luminance_scale"],
+        "blue_scale": blend.get("blue_scale"),
+        "balmer": blend.get("balmer"),
+        "masked_stars": blend.get("masked_stars"),
+        "exposures": {name: exposures.get(name) for name in (HA_FILTER, red, "L") if name in exposures},
+    }
+
+
 def _build_imaging_products(
     output_dir: Path,
     products: list[dict[str, object]],
@@ -1356,53 +1613,207 @@ def _build_imaging_products(
     imaging_dir = output_dir / "imaging"
     imaging_dir.mkdir(parents=True, exist_ok=True)
     options = resolve_stack_options(stack_options, "dso")
+    channel_map = CHANNEL_MAPS[options["channel_map"]]
     grouped_paths: dict[str, list[Path]] = {}
+    frame_exposures: dict[str, list[float | None]] = {}
+    recorded_as: dict[str, str] = {}
     for product in products:
         if product.get("included", True):
-            filter_name = str(product.get("filter_name") or "UNKNOWN")
+            label = str(product.get("filter_name") or "UNKNOWN")
+            filter_name = channel_map.get(label, label)
+            recorded_as[filter_name] = label
             grouped_paths.setdefault(filter_name, []).append(Path(product["aligned"]))
+            frame_exposures.setdefault(filter_name, []).append(_product_exposure(product))
     if not grouped_paths:
         raise ValueError("At least one reviewed DSO light must remain included")
+    remapped = {channel: label for channel, label in recorded_as.items() if channel != label}
+    if remapped:
+        log("DSO color combine: channel assignment " + ", ".join(
+            f"frames recorded as {label} -> {channel}" for channel, label in sorted(remapped.items()))
+            + " (the frames' headers are unchanged)")
     _clear_stack_normalization(products)
+    drizzle_scale, drizzle_summary = int(options["drizzle"]), {}
+    if drizzle_scale:
+        reference_header = drizzle_header(reference_header, drizzle_scale)
+        log(f"DSO color combine: drizzle {drizzle_scale}x, drop size {options['drizzle_pixfrac']:g} "
+            "(calibrated frames re-mapped onto a finer grid)")
+    # Fraction of frames covering each pixel, so processing can crop the edges
+    # that dithering and meridian flips leave covered by only some frames.
+    every_frame = [path for paths in grouped_paths.values() for path in paths]
+    first = fits.getheader(every_frame[0])
+    coverage = frame_coverage(every_frame, (int(first["NAXIS2"]), int(first["NAXIS1"])))
+    if drizzle_scale > 1:
+        coverage = np.repeat(np.repeat(coverage, drizzle_scale, axis=0), drizzle_scale, axis=1)
+    coverage_header = fits.Header({"BUNIT": "percent", "FRAMES": len(every_frame)})
+    coverage_header["COMMENT"] = "Percent of the stacked frames covering each pixel"
+    fits.PrimaryHDU(np.round(coverage * 100).astype(np.uint8), coverage_header).writeto(
+        imaging_dir / "coverage.fits", overwrite=True)
+    full = float(np.mean(coverage >= 0.97))
+    if full < 0.97:
+        log(f"DSO color combine: {100 * (1 - full):.1f}% of the field is covered by fewer than 97% of the frames "
+            "(dithering, drift or meridian flips); Image processing crops it by default")
+
+    # Each filter splits into exposure groups (short star-core frames beside
+    # long ones) that are stacked separately and HDR-merged.
+    plan: list[tuple[str, float | None, list[Path], bool]] = []
+    for filter_name, paths in sorted(grouped_paths.items()):
+        labels = (exposure_clusters(frame_exposures[filter_name]) if options["hdr"] == "auto"
+                  else [None] * len(paths))
+        clusters = sorted({label for label in labels if label is not None}) or [None]
+        for exposure in clusters:
+            members = [path for path, label in zip(paths, labels) if label == exposure]
+            plan.append((filter_name, exposure, members, len(clusters) > 1))
 
     channel_stacks: dict[str, np.ndarray] = {}
     channel_paths: dict[str, str] = {}
     channel_previews: dict[str, str] = {}
-    groups = sorted(grouped_paths.items())
-    for group_index, (filter_name, paths) in enumerate(groups):
-        log(
-            f"DSO color combine: stacking {len(paths)} {filter_name} light(s) "
-            f"with {stack_method} combine"
-        )
+    channel_exposures: dict[str, float | None] = {}
+    channel_gains: dict[str, object] = {}
+    hdr_parts: dict[str, list[tuple[float | None, np.ndarray, list[Path], str]]] = {}
+    left_out: list[dict[str, str]] = []
+    for group_index, (filter_name, exposure, paths, split) in enumerate(plan):
+        label = f"{filter_name} {exposure:g} s" if split else filter_name
+        log(f"DSO color combine: stacking {len(paths)} {label} light(s) with {stack_method} combine")
         normalization = _stack_normalization(products, paths, options, log, detail)
+        mismatched = settings_mismatches(normalization) if normalization else {}
+        if mismatched and len(mismatched) < len(paths) / 2:
+            for index in sorted(mismatched):
+                log(f"WARNING: DSO color combine: {paths[index].name} left out of the {label} stack: "
+                    f"{mismatched[index]}")
+                left_out.append({"frame": paths[index].name, "stack": label, "filter": filter_name,
+                                 "reason": mismatched[index]})
+            kept = [index for index in range(len(paths)) if index not in mismatched]
+            paths, normalization = [paths[index] for index in kept], [normalization[index] for index in kept]
         _record_stack_normalization(products, paths, normalization)
         stack, _ = _blockwise_stack_and_rms(
             paths,
             log,
             progress=lambda value, index=group_index: progress(
-                0.9 + 0.08 * (index + value) / len(groups)
+                0.9 + 0.08 * (index + value) / len(plan)
             ),
             stack_method=stack_method,
             normalization=normalization,
         )
-        stack_path = imaging_dir / f"{filter_name.lower()}_stack.fits"
-        preview_path = imaging_dir / f"{filter_name.lower()}_stack_preview.png"
-        write_fits(stack_path, stack, _stack_header(reference_header, stack_method, paths, normalization, options))
-        write_stack_preview(stack, preview_path)
+        stem = f"{filter_name.lower()}_{exposure:g}s" if split else filter_name.lower()
+        if drizzle_scale:
+            stack, info = drizzle_frames(
+                _drizzle_frames(products, paths, normalization), stack, drizzle_scale,
+                float(options["drizzle_pixfrac"]), log,
+                progress=lambda value, index=group_index: progress(0.9 + 0.08 * (index + value) / len(plan)))
+            drizzle_summary[stem] = info
+            log(f"DSO drizzle {label}: {info['frames']} frame(s) onto a {drizzle_scale}x grid, "
+                f"{info['rejected_pixels']} outlier pixel(s) rejected"
+                + (f", {info['filled_from_stack']} empty output pixel(s) filled from the stack"
+                   if info["filled_from_stack"] else ""))
+        stack_path = imaging_dir / f"{stem}_stack.fits"
+        header = _stack_header(reference_header, stack_method, paths, normalization, options,
+                               filter_name, recorded_as.get(filter_name))
+        group_exposure, gain = _group_exposure(paths, normalization)
+        if split:
+            header["HDRPART"] = (True, "one exposure group of an HDR channel")
+        write_fits(stack_path, stack, header)
+        write_stack_preview(stack, imaging_dir / f"{stem}_stack_preview.png")
+        if split:
+            hdr_parts.setdefault(filter_name, []).append((group_exposure or exposure, stack, paths, str(stack_path.resolve())))
+            channel_gains.setdefault(filter_name, gain)
+            if channel_gains[filter_name] != gain:
+                channel_gains[filter_name] = "mixed"
+            continue
         channel_stacks[filter_name] = stack
         channel_paths[filter_name] = str(stack_path.resolve())
+        channel_previews[filter_name] = str((imaging_dir / f"{stem}_stack_preview.png").resolve())
+        channel_exposures[filter_name], channel_gains[filter_name] = group_exposure, gain
+    if left_out:
+        log(f"DSO color combine: {len(left_out)} frame(s) were taken with another filter or exposure than recorded. "
+            "Cameras and filter wheels sometimes deliver the first frame after a change with the previous settings; "
+            "a filter-wheel settle delay, or discarding the first frame after each change, in the capture software "
+            "prevents it.")
+    hdr_summary: dict[str, object] = {}
+    for filter_name, parts in hdr_parts.items():
+        merged, steps = hdr_combine([(exposure, stack) for exposure, stack, _, _ in parts])
+        longest = max(parts, key=lambda part: part[0] or 0.0)
+        header = _stack_header(reference_header, stack_method, [path for *_, paths, _ in parts for path in paths],
+                               None, options, filter_name, recorded_as.get(filter_name))
+        header["HDRMERGE"] = (True, "saturated cores replaced from shorter exposures")
+        header["HDREXP"] = (",".join(f"{exposure:g}" for exposure, *_ in sorted(parts, key=lambda p: p[0] or 0.0)),
+                            "exposure groups merged (s)")
+        if longest[0]:
+            header["EXPTIME"] = (float(longest[0]), "s; HDR stack is in the longest group's units")
+        stack_path = imaging_dir / f"{filter_name.lower()}_stack.fits"
+        preview_path = imaging_dir / f"{filter_name.lower()}_stack_preview.png"
+        write_fits(stack_path, merged, header)
+        write_stack_preview(merged, preview_path)
+        channel_stacks[filter_name] = merged
+        channel_paths[filter_name] = str(stack_path.resolve())
         channel_previews[filter_name] = str(preview_path.resolve())
+        channel_exposures[filter_name] = longest[0]
+        for step in steps:
+            how = (f"star flux ratio from {step['matched_stars']} stars" if step["scale_method"] == "stars"
+                   else "exposure ratio (too few unsaturated stars matched)" if step["scale_method"] == "exposure"
+                   else "no scaling (no stars or exposure times)")
+            log(f"DSO HDR {filter_name}: {step['short_exposure']:g} s stack scaled x{step['scale']:.3f} to "
+                f"{step['long_exposure']:g} s ({how}"
+                + (f"; exposure ratio {step['exposure_ratio']:.3f}" if step["exposure_ratio"] else "")
+                + f"); {step['replaced_pixels']} saturated or non-linear core pixel(s) replaced")
+        hdr_summary[filter_name] = {
+            "stack": str(stack_path.resolve()),
+            "groups": [{"exposure": exposure, "frames": len(paths), "stack": path}
+                       for exposure, _, paths, path in sorted(parts, key=lambda p: p[0] or 0.0)],
+            "steps": steps,
+        }
 
     true_color = all(c in channel_stacks for c in ("R", "G", "B"))
-    display_stacks, color_note = complete_rgb_channels(channel_stacks, str(options.get("color_fallback", "synthetic")))
+    # Star cores still clipped in a channel's shortest exposure keep a wrong
+    # hue (a red star clipped in R turns green); the colour products get their
+    # colour back from the stars' wings. The per-filter stacks stay as merged.
+    colour_stacks, repair_summary = channel_stacks, None
+    if true_color:
+        masks = {}
+        for filter_name in ("R", "G", "B"):
+            if filter_name in hdr_parts:
+                parts = sorted(hdr_parts[filter_name], key=lambda part: part[0] or 0.0)
+                plateau = float(np.max(median_filter(np.nan_to_num(parts[-1][1]), size=3)))
+                masks[filter_name] = saturated_mask(parts[0][1], plateau)
+            else:
+                masks[filter_name] = saturated_mask(channel_stacks[filter_name])
+        colour_stacks, repair_summary = repair_saturated_colour(channel_stacks, masks)
+        if repair_summary["repaired"]:
+            log(f"DSO color combine: colour restored in {repair_summary['repaired']} star core(s) clipped in some "
+                "channel's shortest exposure (from each star's unsaturated wings); per-filter stacks unchanged. "
+                "Shorter exposures in that filter would capture these cores directly.")
+    display_stacks, color_note = complete_rgb_channels(colour_stacks, str(options.get("color_fallback", "synthetic")))
+    mode = color_mode(color_note)
+    ha_blend, ha_summary = None, None
+    ha_line_path = imaging_dir / "ha_line.fits"
+    if HA_FILTER in channel_stacks and mode in ("true", "synthetic_r", "synthetic_g", "synthetic_b"):
+        # The continuum is the real R stack, or L when red itself is synthetic.
+        ha_blend = hydrogen_alpha_line(channel_stacks, channel_exposures, "L" if mode == "synthetic_r" else "R",
+                                       balmer=float(options["ha_balmer"]))
+        ha_summary = _write_ha_line(ha_line_path, ha_blend, reference_header, options, channel_exposures,
+                                    channel_gains, log)
+    else:
+        ha_line_path.unlink(missing_ok=True)
+        if HA_FILTER in channel_stacks:
+            log("DSO color combine: Hα stack written; "
+                + ("mapped to the red channel because there is no R or L stack" if mode == "ha_red" else
+                   "G and B stacks are needed to blend it into a color image" if not {"G", "B"} <= set(channel_stacks)
+                   else "not blended: there is no R stack and the color fallback is off"))
     lrgb_preview_path, lrgb_cube = write_lrgb_preview(
         display_stacks,
         imaging_dir / "lrgb_preview.png",
+        ha=ha_blend,
+        ha_strength=float(options["ha_strength"]),
     )
     synthetic_cube = imaging_dir / "rgb_linear_synthetic.fits"
     if true_color:
         # Only real R, G and B stacks make the linear science-grade cube.
-        fits.PrimaryHDU(np.stack([channel_stacks[c] for c in ("R", "G", "B")]).astype(np.float32), header=reference_header).writeto(imaging_dir / "rgb_linear.fits", overwrite=True)
+        cube_header = reference_header.copy()
+        cube_header["FILTER"] = ("R,G,B", "filters of the planes, in order")
+        if remapped:
+            cube_header["CHANMAP"] = (options["channel_map"], "channel assignment of the recorded filter names")
+        if repair_summary:
+            cube_header["SATREPR"] = (int(repair_summary["repaired"]), "star cores with colour restored from wings")
+        fits.PrimaryHDU(np.stack([colour_stacks[c] for c in ("R", "G", "B")]).astype(np.float32), header=cube_header).writeto(imaging_dir / "rgb_linear.fits", overwrite=True)
         synthetic_cube.unlink(missing_ok=True)
     else:
         (imaging_dir / "rgb_linear.fits").unlink(missing_ok=True)
@@ -1410,8 +1821,7 @@ def _build_imaging_products(
             # Linear, sky-flattened channels for the interactive stretch viewer,
             # under a name that cannot be mistaken for true color.
             synthetic_header = reference_header.copy()
-            synthetic_header["COLORMOD"] = ("SYNTHETIC_R" if "SYNTHETIC" in (color_note or "") else "BICOLOR",
-                                            "progress preview, not true color")
+            synthetic_header["COLORMOD"] = (str(mode or "bicolor").upper(), "progress preview, not true color")
             cube = np.stack([flatten_background(display_stacks[c]) for c in ("R", "G", "B")]).astype(np.float32)
             # Keep only the footprint every filter covers (nights differ in
             # pointing and camera angle), so edges are blank, not false colour.
@@ -1421,17 +1831,19 @@ def _build_imaging_products(
     if lrgb_cube is not None:
         lrgb_stack_path = imaging_dir / "lrgb_stack.fits"
         cube_header = reference_header.copy()
-        cube_header["COLORMOD"] = ("TRUE" if true_color else "SYNTHETIC_R" if "SYNTHETIC" in (color_note or "") else "BICOLOR",
-                                   "how the red channel was obtained")
+        cube_header["COLORMOD"] = (str(mode or "bicolor").upper(), "how the red channel was obtained")
+        if ha_summary:
+            cube_header["HABLEND"] = (float(options["ha_strength"]), "x Halpha line added to red and luminance")
         fits.PrimaryHDU(np.asarray(lrgb_cube, dtype=np.float32), header=cube_header).writeto(
             lrgb_stack_path,
             overwrite=True,
         )
         if true_color:
-            log("DSO color combine: LRGB preview and RGB FITS cube written")
+            log(f"DSO color combine: {'Hα' if ha_summary else ''}LRGB preview and RGB FITS cube written")
         else:
-            log(f"DSO color combine: no R stack, so the color preview uses a {color_note}. "
-                "Capture R frames for true color; rgb_linear.fits is only written from real R, G and B stacks.")
+            missing = "/".join(channel for channel in ("R", "G", "B") if channel not in channel_stacks)
+            log(f"DSO color combine: no {missing} stack, so the color preview uses a {color_note}. "
+                f"Capture {missing} frames for true color; rgb_linear.fits is only written from real R, G and B stacks.")
     else:
         missing = ", ".join(channel for channel in ("R", "G", "B") if channel not in channel_stacks)
         log(
@@ -1444,15 +1856,22 @@ def _build_imaging_products(
         "channel_stacks": channel_paths,
         "channel_previews": channel_previews,
         "lrgb_preview": str(lrgb_preview_path.resolve()) if lrgb_preview_path else None,
-        "color_mode": "true" if true_color else ("synthetic_r" if "SYNTHETIC" in (color_note or "") else
-                                                 "bicolor" if color_note else None),
+        "color_mode": "true" if true_color else mode,
         "color_note": color_note,
+        "ha_blend": ha_summary,
+        "hdr": hdr_summary or None,
+        "saturated_colour_repair": repair_summary,
+        "drizzle": ({"scale": drizzle_scale, "pixfrac": float(options["drizzle_pixfrac"]), "stacks": drizzle_summary}
+                    if drizzle_scale else None),
         "lrgb_stack": str(lrgb_stack_path.resolve()) if lrgb_stack_path else None,
         "preview_stack": channel_paths[preferred_filter],
         "preview_image": channel_previews[preferred_filter],
         "filter_frame_counts": {
-            filter_name: len(paths) for filter_name, paths in groups
+            filter_name: len(paths) - sum(item["filter"] == filter_name for item in left_out)
+            for filter_name, paths in sorted(grouped_paths.items())
         },
+        "left_out_frames": left_out or None,
+        "channel_map": {"mode": options["channel_map"], "recorded_as": remapped} if remapped else None,
         "stack_method": stack_method,
         "stack_normalization": _stack_normalization_summary(options),
     }
@@ -1476,8 +1895,15 @@ def _stack_header(
     paths: list[Path],
     normalization: list[dict[str, object]] | None,
     options: dict[str, object],
+    filter_name: str | None = None,
+    recorded_as: str | None = None,
 ) -> fits.Header:
     header = reference_header.copy()
+    if filter_name:
+        # The reference frame's FILTER names its own filter, not this stack's.
+        header["FILTER"] = (filter_name, "filter (colour channel) of this stack")
+        if recorded_as and recorded_as != filter_name:
+            header["FILTREC"] = (recorded_as, "filter name the frames were recorded under")
     header["STACKMTH"] = (stack_method, "combine method")
     header["NCOMBINE"] = len(paths)
     header["STKNORM"] = (bool(normalization), "frames mapped to scale*frame+background")
@@ -1915,8 +2341,9 @@ def rebuild_reviewed_calibration_products(
 
     ``stack_method`` None or "auto" picks the preset default (weighted
     winsorized mean for DSO, median otherwise). ``stack_options`` may set
-    "normalize" (default True), "background" ("offset" or "plane") and
-    "fwhm_weighting".
+    "normalize" (default True), "background" ("offset" or "plane"),
+    "fwhm_weighting", "color_fallback" and, for DSO, "ha_strength" (0-5,
+    default 1: how much continuum-subtracted Hα the preview adds to red).
     """
     output_dir = Path(output_dir)
     _cancel_background_scout(output_dir)
@@ -1968,11 +2395,14 @@ def _calibration_options(config: CalibrationConfig) -> dict[str, object]:
     calibration.bad_pixels_in_aperture). Dark scaling is off by default.
     """
     cosmetic = getattr(config, "cosmetic_correction", None)
+    flat_map, _, start, end = flat_filter_mapping(config)
     return {
         "cosmetic_correction": bool(config.workflow_mode in COLOR_PRESETS) if cosmetic is None else bool(cosmetic),
         "dark_scaling": bool(getattr(config, "dark_scaling", False)),
         "dark_offset_shift": bool(getattr(config, "dark_offset_shift", False)),
         "dark_optimization": bool(getattr(config, "dark_optimization", False)),
+        "flat_filter_map": flat_map,
+        "flat_map_nights": [start, end] if flat_map != "labelled" and (start or end) else None,
     }
 
 
@@ -1983,7 +2413,7 @@ def _light_offset_pedestal(config: CalibrationConfig, light_header: fits.Header,
         return float(np.nanmedian(master_bias[::4, ::4])), "master bias"
     matching = []
     for path in config.dark_flats:
-        header = fits.getheader(path)
+        header = frame_header(path)
         exposure = header.get("EXPTIME", header.get("EXPOSURE"))
         if bias_matches(light_header, header) and exposure is not None and float(exposure) <= 1.0:
             matching.append(path)
@@ -2007,8 +2437,8 @@ def _check_calibration_inputs(config: CalibrationConfig, masters_dir: Path) -> N
             raise ValueError("Calibration inputs changed. Choose a new output directory to avoid reusing old calibrated images.")
         saved_options = previous.get("calibration_options")
         if isinstance(saved_options, dict) and any(saved_options.get(key, value) != value for key, value in options.items()):
-            raise ValueError("Calibration options changed (cosmetic correction or dark scaling). Choose a new output "
-                             "directory; the calibrated checkpoints were made with different options.")
+            raise ValueError("Calibration options changed (cosmetic correction, dark scaling or flat filter labels). "
+                             "Choose a new output directory; the calibrated checkpoints were made with different options.")
     else:
         legacy_flats = list(masters_dir.glob("master_flat*.fits"))
         if legacy_flats and (config.dark_flats or any(
@@ -2021,11 +2451,19 @@ def _check_calibration_inputs(config: CalibrationConfig, masters_dir: Path) -> N
                 raise ValueError("Calibration corrections changed. Choose a new output directory; this checkpoint uses different corrections.")
     if config.flats:
         for master in masters_dir.glob("master_flat*.fits"):
-            if fits.getheader(master).get("FLATVER") != FLAT_CALIBRATION_VERSION:
+            header = fits.getheader(master)
+            if header.get("FLATVER") != FLAT_CALIBRATION_VERSION:
                 raise ValueError("Flat calibration has changed. Choose a new output directory to rebuild the masters and calibrated images with exposure-aware flat correction.")
+            # Masters from before the option was recorded were built as labelled.
+            if str(header.get("FLATMAP", "labelled")).lower() != options["flat_filter_map"]:
+                raise ValueError(f"The master flats in this output directory were built with flat filter labels "
+                                 f"'{header.get('FLATMAP', 'labelled')}', not '{options['flat_filter_map']}'. Choose a new "
+                                 "output directory so the flats and the lights calibrated with them are rebuilt.")
     stale = []
     for master in (masters_dir / "master_dark.fits", masters_dir / "master_bias.fits",
-                   *sorted(masters_dir.glob("master_dark_flat_*.fits"))):
+                   *sorted(masters_dir.glob("master_bias_*.fits")),
+                   *sorted(masters_dir.glob("master_dark_flat_*.fits")),
+                   *sorted(masters_dir.glob("master_dark_*s.fits"))):
         if master.exists():
             header = fits.getheader(master)
             if not header.get("NEONSKIP", False) and header.get("MASTVER") != MASTER_CALIBRATION_VERSION:
@@ -2130,52 +2568,432 @@ def _calibration_workers(config: CalibrationConfig, shape: tuple[int, int], log:
     return workers
 
 
-class _DarkSelector:
-    """The master dark for each light, optionally scaled from a bias-subtracted dark."""
+@dataclass(eq=False)
+class _DarkGroup:
+    """One master dark: the camera mode and exposure it was taken at, and its file."""
+    exposure: float | None
+    master: np.ndarray
+    header: fits.Header
+    level: float = 0.0
+    hot: tuple[np.ndarray, np.ndarray] | None = None
+    mode: CameraMode | None = None
+    path: Path | None = None          # the file this master dark was written to; None without darks
+    tag: str = ""                     # camera-mode tag; '' when the run has one mode
+    bias: np.ndarray | None = None    # master bias of the same camera mode
+    bias_path: Path | None = None
 
-    def __init__(self, master_dark: np.ndarray, dark_header: fits.Header, master_bias: np.ndarray | None,
-                 enabled: bool, optimize: bool = False) -> None:
-        self.master_dark, self.dark_header, self.master_bias = master_dark, dark_header, master_bias
-        self.enabled = enabled and master_bias is not None
+
+@dataclass
+class _DarkPlan:
+    """A master dark to build or reuse: its camera mode, exposure, frames and file."""
+    mode: CameraMode
+    exposure: float | None
+    members: list[Path]
+    tag: str = ""
+    path: Path | None = None
+    labels: Counter = field(default_factory=Counter)   # (mode label, source) -> frames
+
+
+@dataclass
+class _BiasPlan:
+    """A master bias of one camera mode."""
+    mode: CameraMode
+    members: list[Path]
+    path: Path
+    tag: str = ""
+    master: np.ndarray | None = None
+    header: fits.Header | None = None
+    labels: Counter = field(default_factory=Counter)
+
+
+def _exposure_label(exposure: float | None) -> str:
+    return f"{exposure:g} s" if exposure is not None else "unknown-exposure"
+
+
+def _label_counts(headers) -> Counter:
+    """(HCG/LCG/HDR, source) -> number of frames, for frames whose header carries a mode label."""
+    return Counter((str(header[MODE_LABEL_CARD]), str(header.get(MODE_SOURCE_CARD, "")))
+                   for header in headers if MODE_LABEL_CARD in header)
+
+
+def _label_text(counts: Counter, total: int) -> str:
+    parts = [f"{label} from {MODE_SOURCES.get(source, 'an earlier run')} ({count})"
+             for (label, source), count in sorted(counts.items())]
+    unlabelled = total - sum(counts.values())
+    if unlabelled:
+        parts.append(f"no mode label ({unlabelled})")
+    return ", ".join(parts)
+
+
+def _require_reusable_master(path: Path, members: list[Path]) -> None:
+    """Refuse a checkpointed master combined from another number of frames.
+
+    A run made before darks and biases were kept apart by camera mode may hold
+    one master averaged over HCG and LCG frames; its calibrated lights do not
+    record which master they used, so only a fresh output directory is safe.
+    """
+    header = fits.getheader(path)
+    combined = header.get("NCOMBINE")
+    if header.get("NEONSKIP") or combined is None or int(combined) == len(members):
+        return
+    raise ValueError(f"{path.name} in this output directory was combined from {int(combined)} frame(s), but its "
+                     f"camera-mode and exposure group now has {len(members)} (masters are built per camera mode, "
+                     "e.g. HCG and LCG apart). Choose a new output directory so the masters and the lights "
+                     "calibrated with them are rebuilt.")
+
+
+def _dark_exposure_groups(darks: list[Path]) -> list[tuple[float | None, list[Path]]]:
+    """Dark frames grouped by exposure, longest first."""
+    groups: list[tuple[float | None, list[Path]]] = []
+    for path in darks:
+        exposure = _exposure(fits.getheader(path))
+        for known, members in groups:
+            if (known is None and exposure is None) or (
+                    known is not None and exposure is not None and np.isclose(known, exposure, rtol=1e-4, atol=1e-4)):
+                members.append(path)
+                break
+        else:
+            groups.append((exposure, [path]))
+    return sorted(groups, key=lambda group: -(group[0] or 0.0))
+
+
+def _used_exposure_groups(groups: list[tuple[float | None, list[Path]]], light_exposures: set[float | None],
+                          scaling: bool, log: Log, where: str = "") -> list[tuple[float | None, list[Path]]]:
+    """The exposure groups of one camera mode's darks that some light needs, longest first.
+
+    Without scaling a light uses the dark of its own exposure; with scaling,
+    the nearest exposure. ``where`` names the mode in the log.
+    """
+    if len(groups) <= 1:
+        return groups
+    used = []
+    for exposure, members in groups:
+        if exposure is None:
+            continue
+        wanted = any(value is not None and np.isclose(value, exposure, rtol=1e-4, atol=1e-4) for value in light_exposures)
+        if not wanted and scaling:
+            wanted = any(value is not None and min(groups, key=lambda group: abs(np.log((group[0] or 1e-9) / value)))[0]
+                         == exposure for value in light_exposures)
+        if wanted:
+            used.append((exposure, members))
+        else:
+            log(f"Dark group {exposure:g} s{where} ({len(members)} frame(s)) is not used: no lights at that exposure"
+                + (" in that mode" if where else ""))
+    if not used:
+        return groups[:1]
+    if len(used) > 1:
+        log(f"Master darks per exposure{where}: " + ", ".join(f"{exposure:g} s from {len(members)} frame(s)"
+                                                              for exposure, members in used))
+    return used
+
+
+def _light_dark_modes(lights: list[Path], light_headers: dict[Path, fits.Header], modes: list[CameraMode],
+                      ignore: tuple[str, ...] = ()) -> dict[Path, CameraMode]:
+    """The dark camera mode each light is calibrated in; never another mode's darks."""
+    result = {}
+    for path in lights:
+        mode = camera_mode(light_headers[path])
+        matches = match_camera_mode(mode, modes, ignore)
+        if len(matches) != 1:
+            raise ValueError(f"No single master-dark camera mode for {path.name} ({mode.label()}): "
+                             + ("no darks were taken in that mode." if not matches else
+                                "its header cannot tell " + " | ".join(m.label() for m in matches) + " apart.")
+                             + " Darks are never used across camera modes.")
+        result[path] = matches[0]
+    return result
+
+
+def _used_dark_groups(darks: list[Path], lights: list[Path], scaling: bool, log: Log,
+                      light_headers: dict[Path, fits.Header] | None = None,
+                      ignore: tuple[str, ...] = ()) -> list[_DarkPlan]:
+    """Master darks some light needs, one per camera mode and exposure; the first is master_dark.fits.
+
+    A light uses the darks of its own camera mode (calibration.camera_mode)
+    only: those of its own exposure, or with scaling the nearest exposure.
+    With one camera mode (the usual case) the plans, file names and log lines
+    are those of exposure-only grouping. With several, the mode most lights
+    use comes first; ``ignore`` lists cards a light may differ in (OFFSET when
+    darks are shifted to the light offset).
+    """
+    if light_headers is None:
+        light_headers = {path: frame_header(path) for path in lights}
+    dark_headers = {path: frame_header(path) for path in darks}
+    by_mode = group_by_mode([(path, dark_headers[path]) for path in darks])
+
+    def labels(group: list[Path]) -> Counter:
+        return _label_counts(dark_headers[path] for path in group)
+
+    if len(by_mode) == 1:
+        mode, members = by_mode[0]
+        exposures = {_exposure(light_headers[path]) for path in lights}
+        return [_DarkPlan(mode, exposure, group, labels=labels(group))
+                for exposure, group in _used_exposure_groups(_dark_exposure_groups(members), exposures, scaling, log)]
+    modes = [mode for mode, _ in by_mode]
+    light_modes = _light_dark_modes(lights, light_headers, modes, ignore)
+    counts = Counter(light_modes[path] for path in lights)
+    first_light = {mode: next((index for index, path in enumerate(lights) if light_modes[path] == mode), len(lights))
+                   for mode in modes}
+    used_modes = sorted((mode for mode in modes if counts[mode]), key=lambda mode: (-counts[mode], first_light[mode]))
+    tags = mode_tags(used_modes)
+    plans: list[_DarkPlan] = []
+    for mode, members in by_mode:
+        if not counts[mode]:
+            log(f"Darks in camera mode {mode.label()} ({len(members)} frame(s)) are not used: no lights in that mode")
+    for mode in used_modes:
+        members = dict(by_mode)[mode]
+        exposures = {_exposure(light_headers[path]) for path in lights if light_modes[path] == mode}
+        where = f" in camera mode {tags[mode]}" if tags[mode] else ""
+        for exposure, group in _used_exposure_groups(_dark_exposure_groups(members), exposures, scaling, log, where):
+            plans.append(_DarkPlan(mode, exposure, group, tags[mode], labels=labels(group)))
+    return plans
+
+
+def _bias_plans(biases: list[Path], masters_dir: Path, primary_mode: CameraMode | None) -> list[_BiasPlan]:
+    """One master bias per camera mode; master_bias.fits is the one matching the main darks' mode."""
+    headers = {path: frame_header(path) for path in biases}
+    groups = group_by_mode([(path, headers[path]) for path in biases])
+
+    def labels(group: list[Path]) -> Counter:
+        return _label_counts(headers[path] for path in group)
+
+    if len(groups) <= 1:
+        return [_BiasPlan(mode, members, masters_dir / "master_bias.fits", labels=labels(members))
+                for mode, members in groups]
+    modes = [mode for mode, _ in groups]
+    matches = match_camera_mode(primary_mode, modes) if primary_mode is not None else []
+    primary = matches[0] if len(matches) == 1 else modes[0]
+    tags = mode_tags(modes)
+    members = dict(groups)
+    return [_BiasPlan(mode, members[mode], masters_dir / ("master_bias.fits" if mode == primary
+                                                          else f"master_bias_{tags[mode]}.fits"), tags[mode],
+                      labels=labels(members[mode]))
+            for mode in [primary, *(mode for mode in modes if mode != primary)]]
+
+
+def _bias_for(mode: CameraMode | None, plans: list[_BiasPlan], ignore: tuple[str, ...] = ()) -> _BiasPlan | None:
+    """The master bias of a camera mode, or None when no bias (or no single one) matches it."""
+    if mode is None or not plans:
+        return None
+    matches = match_camera_mode(mode, [plan.mode for plan in plans], ignore)
+    return next(plan for plan in plans if plan.mode == matches[0]) if len(matches) == 1 else None
+
+
+def _log_camera_modes(plans: list[_DarkPlan], bias_plans: list[_BiasPlan], groups: list[_DarkGroup],
+                      lights: list[Path], light_headers: dict[Path, fits.Header], darks: "_DarkSelector",
+                      log: Log) -> None:
+    """Say where each group's HCG/LCG/HDR label came from, and which masters each mode's lights use."""
+    light_labels = _label_counts(light_headers[path] for path in lights)
+    if light_labels or any(plan.labels for plan in (*plans, *bias_plans)):
+        log("Camera mode labels (HCG/LCG/HDR from a mode folder on the path, else a header card naming the mode): "
+            f"lights: {_label_text(light_labels, len(lights))}")
+        for plan in plans:
+            log(f"Camera mode label of {plan.path.name} ({_exposure_label(plan.exposure)} darks): "
+                f"{_label_text(plan.labels, len(plan.members))}")
+        for plan in bias_plans:
+            log(f"Camera mode label of {plan.path.name} (biases): {_label_text(plan.labels, len(plan.members))}")
+    modes = list(dict.fromkeys(group.mode for group in groups if group.mode is not None))
+    if len(modes) <= 1:
+        return
+    used = Counter(id(darks.group_for(light_headers[path])) for path in lights)
+    log(f"Camera modes: {len(modes)}; each light is calibrated with the darks and bias of its own mode only.")
+    for mode in modes:
+        mode_groups = [group for group in groups if group.mode == mode]
+        lights_in_mode = sum(used[id(group)] for group in mode_groups)
+        masters = ", ".join(f"{group.path.name} ({_exposure_label(group.exposure)}, {used[id(group)]} light(s))"
+                            for group in mode_groups if group.path is not None)
+        bias = _bias_for(mode, bias_plans)
+        log(f"Camera mode {mode_groups[0].tag}: {mode.label()}: {lights_in_mode} light(s); master dark(s) {masters}; "
+            f"master bias {bias.path.name if bias else 'none'}")
+
+
+def _camera_mode_records(groups: list[_DarkGroup], plans: list[_DarkPlan], bias_plans: list[_BiasPlan],
+                         lights: list[Path], light_headers: dict[Path, fits.Header],
+                         darks: "_DarkSelector") -> list[dict[str, object]]:
+    """Manifest summary: each camera mode's settings, light count and the master darks and bias it uses."""
+    used = Counter(id(darks.group_for(light_headers[path])) for path in lights)
+    records = []
+    for mode in dict.fromkeys(group.mode for group in groups if group.mode is not None):
+        mode_groups = [group for group in groups if group.mode == mode]
+        sources = Counter()
+        for plan in plans:
+            if plan.mode == mode:
+                sources.update({MODE_SOURCES.get(source, source): count for (_, source), count in plan.labels.items()})
+        bias = _bias_for(mode, bias_plans)
+        records.append({
+            "tag": mode_groups[0].tag or None,
+            "label": mode.label(),
+            "settings": dict(mode.cards),
+            "mode_label": mode.mode_label,
+            "mode_label_sources": dict(sources),   # where the darks' label came from: frames per source
+            "lights": sum(used[id(group)] for group in mode_groups),
+            "master_darks": {(f"{group.exposure:g}" if group.exposure is not None else "unknown"):
+                             os.path.abspath(group.path) for group in mode_groups if group.path is not None},
+            "master_bias": os.path.abspath(bias.path) if bias is not None else None,
+        })
+    return records
+
+
+def _remove_leaked_dark_light(entries: list[tuple[np.ndarray, fits.Header, Path]], master_bias: np.ndarray,
+                              log: Log) -> list[tuple[np.ndarray, fits.Header, Path]]:
+    """Take the leaked light out of master darks that saw it (calibration.find_light_leaked_darks).
+
+    The leaked master is kept beside it as ``<name>_light_leaked.fits``; the
+    cleaned one carries DARKSRC, which calibrated lights record, so lights
+    calibrated with the leaked dark are calibrated again.
+    """
+    leaked = find_light_leaked_darks([(_exposure(header), master, header) for master, header, _ in entries], master_bias)
+    result = list(entries)
+    for index, info in sorted(leaked.items()):
+        master, header, path = entries[index]
+        kept = path.with_name(f"{path.stem}_light_leaked.fits")
+        write_fits(kept, master, header)
+        thermal = info["clean_rate"] * info["exposure"]
+        cleaned = remove_dark_light(master, master_bias, thermal)
+        header = header.copy()
+        header["DARKSRC"] = (f"leak removed; thermal {info['clean_rate']:.3g} ADU/s from {info['clean_exposure']:g} s",
+                             "large-scale light taken out")
+        header["DARKLEAK"] = (round(float(info["rate"]), 3), "ADU/s above bias before cleaning (saw light)")
+        write_fits(path, cleaned, header)
+        result[index] = (cleaned, fits.getheader(path), path)
+        log(f"WARNING: the {info['exposure']:g} s darks saw light: their signal above bias builds at "
+            f"{info['rate']:.1f} ADU/s with a {info['structure']:.0f} ADU large-scale pattern, against "
+            f"{info['clean_rate']:.2f} ADU/s in the {info['clean_exposure']:g} s darks. Subtracting them would print "
+            "that pattern on every light as blotches no background extraction can remove. Its smooth light was taken "
+            "out (hot pixels and the pixel pattern kept); the original master is kept as "
+            f"{kept.name}. Take darks with the telescope capped and the camera covered, in the dark.")
+    return result
+
+
+def _stamp_dark_source(header: fits.Header, darks: "_DarkSelector", source_header: fits.Header) -> None:
+    """Record the master dark (and bias, camera mode) a light was calibrated with in its header."""
+    group = darks.group_for(source_header)
+    source = group.header.get("DARKSRC")
+    if source:
+        header["DARKSRC"] = (str(source)[:68], "master dark used (cleaned of leaked light)")
+    if group.path is not None:
+        header["DARKMAST"] = (group.path.name[:68], "master dark used for this light")
+    if group.tag:
+        header["CAMMODE"] = (group.tag[:68], "camera mode of the master dark used")
+    if darks.enabled and group.bias_path is not None:
+        header["BIASMAST"] = (group.bias_path.name[:68], "master bias used to scale the dark")
+    for key in (MODE_LABEL_CARD, MODE_SOURCE_CARD):
+        if key in source_header:
+            header[key] = (source_header[key], source_header.comments[key])
+
+
+def _calibrated_current(calibrated_path: Path, darks: "_DarkSelector", source_header: fits.Header) -> bool:
+    """A calibrated light can be reused while the master dark it was made with is still the one in use.
+
+    Lights calibrated before DARKMAST was recorded are judged on DARKSRC alone.
+    """
+    if not calibrated_path.exists():
+        return False
+    header = fits.getheader(calibrated_path)
+    group = darks.group_for(source_header)
+    if str(header.get("DARKSRC", "")) != str(group.header.get("DARKSRC", "")):
+        return False
+    used = header.get("DARKMAST")
+    return used is None or group.path is None or str(used) == group.path.name
+
+
+def _group_dark_path(masters_dir: Path, exposure: float | None, primary: bool, suffix: str = "",
+                     tag: str = "") -> Path:
+    """master_dark.fits for the main group; master_dark[_<mode tag>]_<exposure>s.fits for the others."""
+    if primary:
+        return masters_dir / f"master_dark{suffix}.fits"
+    stem = f"master_dark_{tag}" if tag else "master_dark"
+    return masters_dir / (f"{stem}_{exposure:g}s{suffix}.fits" if exposure is not None else f"{stem}{suffix}.fits")
+
+
+class _DarkSelector:
+    """The master dark for each light, optionally scaled from a bias-subtracted dark.
+
+    Each light gets a master dark of its own camera mode only (several modes,
+    e.g. HCG and LCG lights in one run). Within the mode, with several master
+    darks (one per exposure), the one at its own exposure; with dark scaling,
+    the nearest exposure, scaled with that mode's bias. ``ignore`` lists the
+    cards a light may differ in from its darks (OFFSET when they are shifted).
+    """
+
+    def __init__(self, groups: list[_DarkGroup], enabled: bool, optimize: bool = False,
+                 ignore: tuple[str, ...] = ()) -> None:
+        self.enabled = enabled and all(group.bias is not None for group in groups)
         self._lock = threading.Lock()
-        self._cache: dict[float, np.ndarray] = {}
+        self._cache: dict[tuple[int, float], np.ndarray] = {}
         self.optimize = optimize
-        if optimize:
+        self.ignore = ignore
+        self.groups = [self._prepare(group) for group in groups]
+        self.modes = list(dict.fromkeys(group.mode for group in self.groups if group.mode is not None))
+
+    def _prepare(self, group: _DarkGroup) -> _DarkGroup:
+        master = group.master
+        if self.optimize:
             # Hot pixels carry the dark-current signal the fit uses. The
             # median level stands in for the dark's pedestal: only the excess
             # above it is scaled.
-            self.level = float(np.median(master_dark[::4, ::4]))
-            excess = master_dark - self.level
+            group.level = float(np.median(master[::4, ::4]))
+            excess = master - group.level
             rows, columns = np.nonzero(excess > DARK_OPTIMIZE_MIN_EXCESS)
             strongest = np.argsort(excess[rows, columns])[::-1][:DARK_OPTIMIZE_PIXELS]
-            self.hot = (rows[strongest], columns[strongest])
+            group.hot = (rows[strongest], columns[strongest])
+        return group
+
+    def group_for(self, header: fits.Header) -> _DarkGroup:
+        """The light's master dark: its own camera mode, then its own (or the nearest) exposure.
+
+        ``header`` should carry the folder-name mode (calibration.frame_header).
+        """
+        groups = self.groups
+        if len(self.modes) > 1:
+            mode = camera_mode(header)
+            matches = match_camera_mode(mode, self.modes, self.ignore)
+            if len(matches) != 1:
+                raise ValueError(f"No master dark in the light's camera mode ({mode.label()}): "
+                                 + ("none was built for it" if not matches else "its header cannot tell "
+                                    + " | ".join(match.label() for match in matches) + " apart")
+                                 + ". Darks are never used across camera modes.")
+            groups = [group for group in self.groups if group.mode == matches[0]]
+        if len(groups) == 1:
+            return groups[0]
+        exposure = _exposure(header)
+        if exposure is None:
+            return groups[0]
+        for group in groups:
+            if group.exposure is not None and np.isclose(group.exposure, exposure, rtol=1e-4, atol=1e-4):
+                return group
+        return min(groups, key=lambda group: abs(np.log(group.exposure / exposure)) if group.exposure else np.inf)
 
     def for_light(self, header: fits.Header, light_path: Path | None = None,
                   flat: np.ndarray | None = None) -> tuple[np.ndarray, float | None, str]:
+        group = self.group_for(header)
+        which = (f"{group.exposure:g} s master dark" if len(self.groups) > 1 and group.exposure else "")
+        if which and group.tag:
+            which = f"{which} of camera mode {group.tag} ({group.path.name if group.path else 'unsaved'})"
         if self.optimize and light_path is not None:
             light, _ = read_fits(light_path)
-            fitted, used = fit_dark_scale(light, self.master_dark, flat, self.hot, self.level)
+            fitted, used = fit_dark_scale(light, group.master, flat, group.hot, group.level)
             if fitted is None:
-                return self.master_dark, None, f"dark optimization skipped: only {used} usable hot pixel(s)"
+                return group.master, None, f"dark optimization skipped: only {used} usable hot pixel(s)"
             low, high = DARK_OPTIMIZE_RANGE
             factor = round(min(max(fitted, low), high), 3)
-            dark = (np.float32(self.level) + (self.master_dark - np.float32(self.level)) * np.float32(factor)).astype(np.float32)
+            dark = (np.float32(group.level) + (group.master - np.float32(group.level)) * np.float32(factor)).astype(np.float32)
             clamp = f" (fit {fitted:.3f} clamped)" if factor != round(fitted, 3) else ""
-            return dark, factor, f"dark optimized from {used} hot pixels{clamp}"
+            return dark, factor, f"{which + ' ' if which else ''}dark optimized from {used} hot pixels{clamp}"
         if not self.enabled:
-            return self.master_dark, None, ""
-        factor, reason = dark_scale_factor(self.dark_header, header)
+            return group.master, None, which
+        factor, reason = dark_scale_factor(group.header, header)
         # Round so lights at nearly equal settings share one scaled dark;
         # scaling by the rounded factor keeps parallel runs deterministic.
         factor = round(factor, 3)
         if abs(factor - 1.0) < 0.005:
-            return self.master_dark, 1.0, ""
+            return group.master, 1.0, which
+        key = (self.groups.index(group), factor)
         with self._lock:
-            if factor not in self._cache:
+            if key not in self._cache:
                 if len(self._cache) >= 4:
                     self._cache.pop(next(iter(self._cache)))
-                self._cache[factor] = scale_master_dark(self.master_dark, self.master_bias, factor)
-            return self._cache[factor], factor, reason
+                self._cache[key] = scale_master_dark(group.master, group.bias, factor)
+            return self._cache[key], factor, f"{which}: {reason}" if which else reason
 
 
 @dataclass
@@ -2189,6 +3007,8 @@ class _LightJob:
     filter_name: str
     master_flat: np.ndarray | None
     reuse: bool
+    recalibrate: bool = False      # the calibrated file was made with a master dark since replaced
+    dark_group: _DarkGroup | None = None
 
 
 @dataclass
@@ -2236,11 +3056,12 @@ def _process_light(job: _LightJob, context: _CalibrationContext) -> _LightResult
 
     config, name = context.config, job.light_path.name
     frame = f"{job.index + 1:03d}/{context.total:03d}"
-    if job.calibrated_path.exists():
+    if job.calibrated_path.exists() and not job.recalibrate:
         say(f"Stage 02/05: reusing calibrated light {frame}: {name}")
         calibrated, header = read_fits(job.calibrated_path)
     else:
-        say(f"Stage 02/05: calibrating light {frame}: {name}")
+        say(f"Stage 02/05: {'re' if job.recalibrate else ''}calibrating light {frame}: {name}"
+            + (" (its master dark was replaced)" if job.recalibrate else ""))
         dark, dark_scale, reason = context.darks.for_light(job.source_header, job.light_path, job.master_flat)
         if reason:
             note(f"{name}: {reason}" if dark_scale is None else f"{name}: master dark thermal signal x{dark_scale:.3f} ({reason})")
@@ -2249,6 +3070,7 @@ def _process_light(job: _LightJob, context: _CalibrationContext) -> _LightResult
         if dark_scale is not None:
             header["DARKSCAL"] = (dark_scale, "master dark thermal-signal scale")
             header["DARKOPT"] = (bool(context.darks.optimize), "scale fitted on hot pixels (dark optimization)")
+        _stamp_dark_source(header, context.darks, job.source_header)
         write_fits(job.calibrated_path, calibrated, header)
     note(f"{name}: filter {job.filter_name}, observing night {job.night or 'unknown'}")
     registration = FrameAlignment()
@@ -2304,8 +3126,17 @@ def _light_results(jobs: list[_LightJob], context: _CalibrationContext, workers:
 
 def _dark_subtracted(path: Path, darks: _DarkSelector) -> np.ndarray:
     data, header = read_fits(path)
-    dark = darks.for_light(header)[0]
+    dark = darks.for_light(with_frame_mode(header, path))[0]
     return data - dark if dark.shape == data.shape else data
+
+
+def _light_masters(group: _DarkGroup, darks: _DarkSelector) -> dict[str, object]:
+    """Manifest record of the masters a light was calibrated with."""
+    return {
+        "camera_mode": group.tag or None,
+        "master_dark_used": os.path.abspath(group.path) if group.path is not None else None,
+        "master_bias_used": os.path.abspath(group.bias_path) if darks.enabled and group.bias_path is not None else None,
+    }
 
 
 def _master_provenance(path: Path, keys: tuple[str, ...]) -> dict[str, object] | None:
@@ -2315,7 +3146,56 @@ def _master_provenance(path: Path, keys: tuple[str, ...]) -> dict[str, object] |
     return {"path": str(path.resolve()), **{key: header[key] for key in keys if key in header}}
 
 
+CALIBRATION_INPUT_ROLES = ("darks", "flats", "dark_flats", "biases", "lights")
+
+
 def run_calibration_pipeline(
+    config: CalibrationConfig,
+    log: Log = print,
+    progress: Progress = lambda _: None,
+) -> dict[str, object]:
+    """Calibrate and align a run; frames given as ``<tarball>::<member>`` are extracted for the run.
+
+    Tarball members are extracted below ``<output>/raw_extracted`` and deleted
+    when the run ends, so raw frames only take their full size on disk while
+    they are being calibrated; the tarballs are never changed. The manifest
+    records each light's tarball address as its source, which photometry uses
+    to re-extract the raw frames it checks for saturation.
+    """
+    config.validate()
+    inputs = [path for role in CALIBRATION_INPUT_ROLES for path in getattr(config, role)]
+    if not any(is_member_path(path) for path in inputs):
+        return _run_calibration_pipeline(config, log, progress)
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    with extracted_inputs(inputs, config.output_dir / RAW_EXTRACTION_DIR, log) as mapping:
+        staged = replace(config, **{role: [resolve_archive_path(path, mapping) for path in getattr(config, role)]
+                                    for role in CALIBRATION_INPUT_ROLES})
+        manifest = _run_calibration_pipeline(staged, log, progress)
+        manifest = _record_archive_sources(config.output_dir, manifest, mapping)
+    return manifest
+
+
+def _record_archive_sources(output_dir: Path, manifest: dict[str, object],
+                            mapping: dict[str, Path]) -> dict[str, object]:
+    """Point the manifest's raw-frame paths at their tarball members instead of the deleted extracted copies."""
+    original = {os.path.abspath(path): member for member, path in mapping.items()}
+
+    def persistent(value: object) -> object:
+        return original.get(os.path.abspath(str(value)), value) if value else value
+
+    for frame in manifest.get("frames", []) or []:
+        if frame.get("source"):
+            frame["source"] = persistent(frame["source"])
+    for role in CALIBRATION_INPUT_ROLES:
+        if isinstance(manifest.get(role), list):
+            manifest[role] = [persistent(path) for path in manifest[role]]
+    if manifest.get("alignment_reference"):
+        manifest["alignment_reference"] = persistent(manifest["alignment_reference"])
+    manifest["raw_archives"] = sorted({member.split("::", 1)[0] for member in mapping})
+    return _write_calibration_manifest(output_dir, manifest)
+
+
+def _run_calibration_pipeline(
     config: CalibrationConfig,
     log: Log = print,
     progress: Progress = lambda _: None,
@@ -2356,7 +3236,8 @@ def run_calibration_pipeline(
         raise ValueError("Use either dark scaling or the dark offset shift, not both: scaling needs biases at the "
                          "darks' offset, the shift moves darks to the lights' offset.")
     validate_calibration_metadata(config.darks, config.flats, config.lights, log, config.dark_flats,
-                                  allow_dark_scaling=dark_scaling, allow_offset_shift=offset_shift)
+                                  allow_dark_scaling=dark_scaling, allow_offset_shift=offset_shift,
+                                  per_mode_masters=True)
     _check_calibration_inputs(config, masters_dir)
     log(f"Calibration corrections: dark={'ON' if config.darks else 'SKIPPED'}"
         f"{' (scaled per light)' if dark_scaling else ''}, flat={'ON' if config.flats else 'SKIPPED'}, "
@@ -2366,54 +3247,135 @@ def run_calibration_pipeline(
     master_bias_path = masters_dir / "master_bias.fits"
     mask_path = bad_pixel_mask_path(config.output_dir)
     lights = sorted(config.lights, key=frame_sort_key)
+    # Light headers with the HCG/LCG/HDR folder-name camera mode, where no card records it.
+    light_headers = {path: frame_header(path) for path in lights}
     light_shape = read_fits(config.lights[0])[0].shape
-    master_bias = bias_header = None
-    if biases:
-        if master_bias_path.exists():
-            log("Stage 01/05: reusing checkpointed master bias")
-            master_bias = read_fits(master_bias_path)[0]
+    mode_ignore = ("OFFSET",) if offset_shift else ()
+    # One master dark per camera mode and light exposure (e.g. HCG and LCG
+    # lights, short star-core frames beside long ones); master_dark.fits is
+    # the longest exposure of the mode most lights use.
+    dark_plans = (_used_dark_groups(list(config.darks), lights, dark_scaling, log, light_headers, mode_ignore)
+                  if config.darks else [])
+    for index, plan in enumerate(dark_plans):
+        plan.path = _group_dark_path(masters_dir, plan.exposure, index == 0, tag=plan.tag)
+    several_modes = len({plan.mode for plan in dark_plans}) > 1
+    bias_plans = _bias_plans(biases, masters_dir, dark_plans[0].mode if dark_plans else None) if biases else []
+    for plan in bias_plans:
+        which = f" for camera mode {plan.tag} ({plan.path.name})" if len(bias_plans) > 1 else ""
+        if plan.path.exists():
+            log(f"Stage 01/05: reusing checkpointed master bias{which}")
+            _require_reusable_master(plan.path, plan.members)
+            plan.master = read_fits(plan.path)[0]
         else:
-            log(f"Stage 01/05: building master bias from {len(biases)} frame(s)")
-            bias_cards: dict[str, object] = {}
-            master_bias = create_master_bias(biases, log, detail, provenance=bias_cards)
-            write_fits(master_bias_path, master_bias, header=bias_cards)
-        bias_header = fits.getheader(master_bias_path)
-        if master_bias.shape != light_shape:
+            log(f"Stage 01/05: building master bias{which} from {len(plan.members)} frame(s)")
+            bias_cards: dict[str, object] = {"CAMMODE": plan.tag} if plan.tag else {}
+            plan.master = create_master_bias(plan.members, log, detail, provenance=bias_cards)
+            write_fits(plan.path, plan.master, header=bias_cards)
+        plan.header = fits.getheader(plan.path)
+        if plan.master.shape != light_shape:
             raise ValueError("Bias frames do not match the light image size")
+    master_bias = bias_plans[0].master if bias_plans else None
+    bias_header = bias_plans[0].header if bias_plans else None
+    primary_darks = dark_plans[0].members if dark_plans else []
     if master_dark_path.exists() and master_flat_path.exists():
         log("Stage 01/05: reusing checkpointed master calibration frames")
+        if primary_darks:
+            _require_reusable_master(master_dark_path, primary_darks)
         master_dark, _ = read_fits(master_dark_path)
     else:
         log("Stage 01/05: building master calibration frames")
-        dark_cards: dict[str, object] = {}
-        master_dark = create_master_dark(config.darks, log, light_shape, detail=detail, provenance=dark_cards)
+        dark_cards: dict[str, object] = {"CAMMODE": dark_plans[0].tag} if dark_plans and dark_plans[0].tag else {}
+        master_dark = create_master_dark(primary_darks, log, light_shape, detail=detail, provenance=dark_cards)
         write_fits(master_dark_path, master_dark, header=dark_cards)
-    dark_header = fits.getheader(master_dark_path)
+    entries: list[tuple[np.ndarray, fits.Header, Path]] = [(master_dark, fits.getheader(master_dark_path),
+                                                            master_dark_path)]
+    for plan in dark_plans[1:]:
+        label = _exposure_label(plan.exposure) + (f" {plan.tag}" if plan.tag else "")
+        if plan.path.exists():
+            log(f"Stage 01/05: reusing checkpointed {label} master dark")
+            _require_reusable_master(plan.path, plan.members)
+            other_master = read_fits(plan.path)[0]
+        else:
+            log(f"Stage 01/05: building {label} master dark from {len(plan.members)} frame(s)")
+            cards: dict[str, object] = {"CAMMODE": plan.tag} if plan.tag else {}
+            other_master = create_master_dark(plan.members, log, light_shape, detail=detail, provenance=cards)
+            write_fits(plan.path, other_master, header=cards)
+        entries.append((other_master, fits.getheader(plan.path), plan.path))
+    plan_modes = list(dict.fromkeys(plan.mode for plan in dark_plans))
+    # Leaked light shows as a dark-current rate far above the other exposures'
+    # at the same settings, so the exposures are compared within one mode.
+    for mode in plan_modes:
+        indices = [index for index, plan in enumerate(dark_plans) if plan.mode == mode]
+        bias = _bias_for(mode, bias_plans)
+        if bias is not None and len(indices) > 1:
+            for index, entry in zip(indices, _remove_leaked_dark_light([entries[index] for index in indices],
+                                                                       bias.master, log)):
+                entries[index] = entry
+    master_dark, dark_header = entries[0][0], entries[0][1]
+    master_dark_paths = {(f"{plan.tag}/" if several_modes else "")
+                         + (f"{plan.exposure:g}" if plan.exposure is not None else "unknown"): str(plan.path.resolve())
+                         for plan in dark_plans}
     # Flats may reuse the light dark only when their exposure and settings
     # match the darks themselves, so they always get the unmodified master;
     # offset shifting and dark optimization apply to lights only.
     flat_master_dark = master_dark
+    # Each mode's longest master dark is a candidate for flats of that mode.
+    first_of_mode: dict[CameraMode, int] = {}
+    for index, plan in enumerate(dark_plans):
+        first_of_mode.setdefault(plan.mode, index)
+    flat_light_darks = [(entries[index][0], dark_plans[index].members) for index in first_of_mode.values()]
     if offset_shift:
-        light_header = fits.getheader(lights[0])
-        light_offsets = {_offset(fits.getheader(path)) for path in lights}
-        dark_offset, light_offset = _offset(fits.getheader(config.darks[0])), _offset(light_header)
-        if len(light_offsets) > 1:
-            raise ValueError(f"Lights mix offsets {sorted(o for o in light_offsets if o is not None)}; "
-                             "calibrate each offset group separately.")
-        if dark_offset is not None and light_offset is not None and not np.isclose(dark_offset, light_offset):
-            pedestal, reference = _light_offset_pedestal(config, light_header, master_bias, bias_header, log)
-            master_dark, shift_cards = offset_shifted_dark(master_dark, dark_offset, light_offset, pedestal, reference, log)
-            dark_header = dark_header.copy()
-            for key, value in shift_cards.items():
-                dark_header[key] = value
-            # Kept beside the unshifted master for provenance; lights use this one.
-            write_fits(masters_dir / "master_dark_offset_shifted.fits", master_dark, dark_header)
-        else:
-            log("Dark offset shift: darks and lights already share an offset; no shift applied")
-    if dark_scaling and not bias_matches(dark_header, bias_header):
-        raise ValueError("Dark scaling needs bias frames taken with the darks' gain, offset and binning; "
-                         "the selected biases differ. Select matching biases or turn dark scaling off.")
-    darks = _DarkSelector(master_dark, dark_header, master_bias, dark_scaling, optimize=dark_optimization)
+        light_modes = ({path: dark_plans[0].mode for path in lights} if not several_modes else
+                       _light_dark_modes(lights, light_headers, plan_modes, mode_ignore))
+        for mode in plan_modes:
+            mode_lights = [path for path in lights if light_modes[path] == mode]
+            if not mode_lights:
+                continue
+            where = f" (camera mode {dark_plans[first_of_mode[mode]].tag})" if several_modes else ""
+            light_header = light_headers[mode_lights[0]]
+            light_offsets = {_offset(light_headers[path]) for path in mode_lights}
+            indices = [index for index, plan in enumerate(dark_plans) if plan.mode == mode]
+            dark_offset = _offset(frame_header(dark_plans[indices[0]].members[0]))
+            light_offset = _offset(light_header)
+            if len(light_offsets) > 1:
+                raise ValueError(f"Lights{where} mix offsets {sorted(o for o in light_offsets if o is not None)}; "
+                                 "calibrate each offset group separately.")
+            if dark_offset is not None and light_offset is not None and not np.isclose(dark_offset, light_offset):
+                light_bias = _bias_for(camera_mode(light_header), bias_plans)
+                pedestal, reference = _light_offset_pedestal(
+                    config, light_header, light_bias.master if light_bias else None,
+                    light_bias.header if light_bias else None, log)
+                for index in indices:
+                    master, header, path = entries[index]
+                    master, shift_cards = offset_shifted_dark(master, dark_offset, light_offset, pedestal, reference, log)
+                    header = header.copy()
+                    for key, value in shift_cards.items():
+                        header[key] = value
+                    # Kept beside the unshifted master for provenance; lights use this one.
+                    shifted_path = path.with_name(f"{path.stem}_offset_shifted.fits")
+                    write_fits(shifted_path, master, header)
+                    entries[index] = (master, header, shifted_path)
+            else:
+                log(f"Dark offset shift{where}: darks and lights already share an offset; no shift applied")
+        master_dark, dark_header = entries[0][0], entries[0][1]
+    if dark_scaling:
+        for mode in plan_modes:
+            if _bias_for(mode, bias_plans) is None:
+                raise ValueError("Dark scaling needs bias frames taken with the darks' gain, offset and binning; "
+                                 "the selected biases differ. Select matching biases or turn dark scaling off."
+                                 + (f" No master bias matches the darks of camera mode {mode.label()}; biases are "
+                                    "never used across camera modes." if several_modes else ""))
+    dark_groups = []
+    for plan, (master, header, path) in zip(dark_plans or [None], entries):
+        bias = _bias_for(plan.mode, bias_plans) if plan is not None else None
+        dark_groups.append(_DarkGroup(_exposure(header), master, header,
+                                      mode=plan.mode if plan is not None else None,
+                                      path=path if plan is not None else None,
+                                      tag=plan.tag if plan is not None else "",
+                                      bias=bias.master if bias is not None else None,
+                                      bias_path=bias.path if bias is not None else None))
+    darks = _DarkSelector(dark_groups, dark_scaling, optimize=dark_optimization, ignore=mode_ignore)
+    _log_camera_modes(dark_plans, bias_plans, dark_groups, lights, light_headers, darks, log)
     # Raw lights carry thousands of fixed hot-pixel clusters that crowd real
     # stars out of the registration source list; choose on dark-subtracted data.
     reference_index = (select_reference_index(_dark_subtracted(path, darks) for path in lights[:5])
@@ -2426,10 +3388,12 @@ def run_calibration_pipeline(
         and expected_aligned
         and all(_alignment_checkpoint_current(path, config.align_frames, reference_light.name, interpolation)
                 for path in expected_aligned)
+        and all(_calibrated_current(calibrated_dir / path.name, darks, light_headers[path]) for path in lights)
     ):
         log("Resume checkpoint: all aligned lights already exist; skipping calibration and alignment")
         manifest = resume_calibration_products(config.output_dir, log, progress)
         manifest.update(_serialize_calibration_config(config))
+        manifest["camera_modes"] = _camera_mode_records(dark_groups, dark_plans, bias_plans, lights, light_headers, darks)
         return _write_calibration_manifest(config.output_dir, manifest)
 
     flat_invalid: list[np.ndarray] = []
@@ -2442,6 +3406,9 @@ def run_calibration_pipeline(
         master_bias=master_bias,
         bias_header=bias_header,
         invalid_pixels=flat_invalid,
+        dark_paths=primary_darks,
+        light_darks=flat_light_darks,
+        biases=[(plan.master, plan.header) for plan in bias_plans],
     )
     bad_pixel_mask = None
     if mask_path.exists() and fits.getheader(mask_path).get("BPMVER") == BAD_PIXEL_MASK_VERSION:
@@ -2472,10 +3439,14 @@ def run_calibration_pipeline(
     provenance = {
         "master_dark": _master_provenance(master_dark_path, ("NEONSKIP", "MASTVER", "MASTCMB", "MASTSIG", "NCOMBINE",
                                                              "EXPTIME", "CCD-TEMP", "DARKNOIS")),
+        "master_darks_by_exposure": master_dark_paths if len(master_dark_paths) > 1 else None,
         "master_bias": _master_provenance(master_bias_path, ("MASTVER", "MASTCMB", "NCOMBINE", "GAIN", "OFFSET"))
         if biases else None,
+        "master_biases_by_mode": {plan.tag: str(plan.path.resolve()) for plan in bias_plans}
+        if len(bias_plans) > 1 else None,
         "master_flats": {key: _master_provenance(path, ("FLATVER", "MASTVER", "FLATDSRC", "FLATDCOR", "FLATBIAS",
-                                                         "DFCOUNT", "NCOMBINE", "FLATNITE", "FLATNBAD"))
+                                                         "DFCOUNT", "NCOMBINE", "FLATNITE", "FLATNBAD", "FLATMAP",
+                                                         "FLATFREC"))
                          for key, path in master_flat_paths.items()},
         "bad_pixel_mask": _master_provenance(mask_path, ("BPMVER", "BPMNBAD", "BPMHOT", "BPMLOW", "BPMHIGH", "BPMHADU")),
         "cosmetic_correction": bool(cosmetic_mask is not None),
@@ -2508,10 +3479,10 @@ def run_calibration_pipeline(
     }
     total = len(lights)
     reference_calibrated = calibrated_dir / reference_light.name
-    if reference_calibrated.exists():
+    if _calibrated_current(reference_calibrated, darks, light_headers[reference_light]):
         reference, reference_header = read_fits(reference_calibrated)
     else:
-        source_header = fits.getheader(reference_light)
+        source_header = light_headers[reference_light]
         reference_flat = _select_master_flat(infer_filter_name(reference_light, source_header), master_flats, log,
                                              observing_night(source_header), flat_nights, flat_warnings)
         reference_dark, reference_scale, reference_reason = darks.for_light(source_header, reference_light, reference_flat)
@@ -2522,6 +3493,7 @@ def run_calibration_pipeline(
         if reference_scale is not None:
             reference_header["DARKSCAL"] = (reference_scale, "master dark thermal-signal scale")
             reference_header["DARKOPT"] = (bool(darks.optimize), "scale fitted on hot pixels (dark optimization)")
+        _stamp_dark_source(reference_header, darks, source_header)
         write_fits(reference_calibrated, reference, reference_header)
     reference_aligned = aligned_dir / reference_light.name
     if _alignment_checkpoint_current(reference_aligned, config.align_frames, reference_light.name, interpolation):
@@ -2532,17 +3504,19 @@ def run_calibration_pipeline(
 
     jobs: list[_LightJob] = []
     for index, light_path in enumerate(lights):
-        source_header = fits.getheader(light_path)
+        source_header = light_headers[light_path]
         night = observing_night(source_header)
         light_filter = infer_filter_name(light_path, source_header)
         calibrated_path = calibrated_dir / light_path.name
         aligned_path = aligned_dir / light_path.name
-        reuse = calibrated_path.exists() and _alignment_checkpoint_current(
+        current = _calibrated_current(calibrated_path, darks, source_header)
+        reuse = current and _alignment_checkpoint_current(
             aligned_path, config.align_frames, reference_light.name, interpolation)
-        master_flat = None if reuse or calibrated_path.exists() else _select_master_flat(
+        master_flat = None if current else _select_master_flat(
             light_filter, master_flats, log, night, flat_nights, flat_warnings)
         jobs.append(_LightJob(index, light_path, calibrated_path, aligned_path, source_header, night,
-                              light_filter, master_flat, reuse))
+                              light_filter, master_flat, reuse, recalibrate=calibrated_path.exists() and not current,
+                              dark_group=darks.group_for(source_header)))
     context = _CalibrationContext(config, total, reference_light, registration_reference, interpolation,
                                   darks, cosmetic_mask, reference_header)
 
@@ -2564,6 +3538,7 @@ def run_calibration_pipeline(
                     previous=existing_by_path.get(path_key(aligned_path)),
                 )
                 product["observing_night"] = night
+                product.update(_light_masters(job.dark_group, darks))
                 written_aligned_paths.append(aligned_path)
                 products.append(product)
                 if product.get("included", True):
@@ -2610,6 +3585,7 @@ def run_calibration_pipeline(
                 filter_name=infer_filter_name(light_path, result.header),
             )
             product["observing_night"] = night
+            product.update(_light_masters(job.dark_group, darks))
             product["alignment_interpolation"] = interpolation if config.align_frames else None
             if result.dark_scale is not None:
                 product["dark_scale"] = result.dark_scale
@@ -2667,8 +3643,10 @@ def run_calibration_pipeline(
     detail(f"calibration and alignment finished in {time.monotonic() - started:.1f} s")
     manifest = {
         "master_dark": str(master_dark_path.resolve()),
+        "master_darks": master_dark_paths,
         "master_flat": str(master_flat_path.resolve()),
         "master_bias": str(master_bias_path.resolve()) if biases else None,
+        "camera_modes": _camera_mode_records(dark_groups, dark_plans, bias_plans, lights, light_headers, darks),
         "bad_pixel_mask": str(mask_path.resolve()) if mask_path.exists() else None,
         "master_flats": {
             filter_name: str(path.resolve())

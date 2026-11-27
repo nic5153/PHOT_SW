@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+import re
 import time
 import warnings
 
@@ -361,31 +362,272 @@ def _master_cards(headers: Sequence[fits.Header], imagetyp: str) -> dict[str, ob
         cards["EXPTIME"] = float(np.median(exposures))
     if temperatures:
         cards["CCD-TEMP"] = float(np.median(temperatures))
-    for key in ("GAIN", "OFFSET", "XBINNING", "YBINNING", "INSTRUME", "READMODE", "HCG", "HDR"):
+    for key in ("GAIN", "OFFSET", "XBINNING", "YBINNING", *_MODE_KEYS, MODE_SOURCE_CARD):
         value = next((h[key] for h in headers if key in h), None)
         if value is not None:
             cards[key] = value
     return cards
 
 
+# ------------------------------------------------------------ camera modes ---
+# A frame's camera mode is what sets its pedestal, dark current and ADU scale
+# apart from exposure and temperature: gain, offset, binning, image size and,
+# where a card records them, the camera, readout mode and conversion-gain mode
+# (HCG/LCG/HDR on Sony IMX585-class sensors). Darks and biases are matched
+# to lights only within one mode.
 _SETTING_KEYS = ("GAIN", "OFFSET", "XBINNING", "YBINNING", "NAXIS1", "NAXIS2")
-_MODE_KEYS = ("INSTRUME", "READMODE", "HCG", "HDR")
+# The frame's mode label (HCG/LCG/HDR) and where it came from, set by with_frame_mode.
+MODE_LABEL_CARD = "NEONMODE"
+MODE_SOURCE_CARD = "NEONMSRC"
+_MODE_KEYS = ("INSTRUME", "READOUTM", "READMODE", "HCG", "HDR", MODE_LABEL_CARD)
+MODE_LABELS = ("HCG", "LCG", "HDR")
+MODE_SOURCES = {"folder": "folder name", "header": "header"}
+_TRUE_WORDS, _FALSE_WORDS = {"T", "TRUE", "1", "ON", "YES", "Y"}, {"F", "FALSE", "0", "OFF", "NO", "N"}
+
+
+def folder_camera_mode(path: Path | str) -> str | None:
+    """HCG, LCG or HDR when a folder on the frame's path has exactly that name (any case; the nearest wins).
+
+    The folder may sit at any depth: Lights/HCG/R/2s/x.fit and Lights/R/HCG/x.fit
+    are both HCG. Only whole folder names count, never the file name or part
+    of a folder name ('HCG_test', 'M31-HDR').
+    """
+    for part in reversed(Path(path).parent.parts):
+        name = part.strip().upper()
+        if name in MODE_LABELS:
+            return name
+    return None
+
+
+def _card_flag(value: object) -> bool | None:
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return bool(value)
+    text = str(value).strip().upper()
+    return True if text in _TRUE_WORDS else False if text in _FALSE_WORDS else None
+
+
+def header_camera_mode(header: fits.Header) -> tuple[str, str] | None:
+    """(HCG/LCG/HDR, the card that says so) when a header card names the conversion-gain mode.
+
+    A READOUTM/READMODE value naming HCG, LCG or HDR (or high/low conversion
+    gain), an HCG card (true: HCG, false: LCG) or a true HDR card. 'Default',
+    which ToupTek's ASCOM driver writes whichever conversion gain is set in its
+    own settings dialog, names nothing.
+    """
+    for key in ("READOUTM", "READMODE"):
+        if key not in header:
+            continue
+        words = {word for word in re.split(r"[^A-Z0-9]+", str(header[key]).upper()) if word}
+        named = sorted(words & set(MODE_LABELS))
+        if len(named) == 1:
+            return named[0], f"{key}={str(header[key]).strip()!r}"
+        if "CONVERSION" in words and ("HIGH" in words) != ("LOW" in words):
+            return ("HCG" if "HIGH" in words else "LCG"), f"{key}={str(header[key]).strip()!r}"
+    if "HCG" in header and _card_flag(header["HCG"]) is not None:
+        return ("HCG" if _card_flag(header["HCG"]) else "LCG"), f"HCG={header['HCG']}"
+    if "HDR" in header and _card_flag(header["HDR"]):
+        return "HDR", f"HDR={header['HDR']}"
+    return None
+
+
+def with_frame_mode(header: fits.Header, path: Path | str | None) -> fits.Header:
+    """The header plus the frame's mode label: NEONMODE (HCG/LCG/HDR) and NEONMSRC (its source).
+
+    A folder on the path named HCG, LCG or HDR (folder_camera_mode) comes
+    first, then a header card naming the mode (header_camera_mode). A folder
+    that disagrees with the header stops calibration. A frame with neither is
+    returned unchanged and matched on its other settings, as before.
+    """
+    if path is None or MODE_LABEL_CARD in header:
+        return header
+    folder, recorded = folder_camera_mode(path), header_camera_mode(header)
+    if folder and recorded and folder != recorded[0]:
+        raise ValueError(f"{Path(path).name} is in a folder named {folder}, but its header records {recorded[0]} "
+                         f"({recorded[1]}). Move the frame to the folder of its mode, or check the capture settings; "
+                         "calibration does not guess which is right.")
+    if folder:
+        label, source = folder, "folder"
+    elif recorded:
+        label, source = recorded[0], "header"
+    else:
+        return header
+    header = header.copy()
+    header[MODE_LABEL_CARD] = (label, "camera mode HCG/LCG/HDR")
+    header[MODE_SOURCE_CARD] = (source, "camera mode from a folder name or header card")
+    return header
+
+
+def frame_header(path: Path | str) -> fits.Header:
+    """Primary header of a frame with its camera-mode label (with_frame_mode)."""
+    return with_frame_mode(fits.getheader(path), path)
+
+
+def _mode_value(key: str, value: object) -> str:
+    if key in _SETTING_KEYS:
+        try:
+            number = float(value)  # GAIN='100' (a string) and GAIN=100 are one gain
+        except (TypeError, ValueError):
+            pass
+        else:
+            if np.isfinite(number):
+                return f"{number:.6g}"
+    return str(value).strip().upper()
+
+
+@dataclass(frozen=True)
+class CameraMode:
+    """The camera-mode cards a frame records, normalized (see camera_mode).
+
+    ``shown`` keeps the values as written, for labels; it takes no part in
+    comparisons.
+    """
+    cards: tuple[tuple[str, str], ...] = ()
+    shown: tuple[tuple[str, str], ...] = field(default=(), compare=False, hash=False, repr=False)
+
+    def value(self, key: str) -> str | None:
+        return dict(self.cards).get(key)
+
+    @property
+    def mode_label(self) -> str | None:
+        """HCG/LCG/HDR from a mode folder or header card (with_frame_mode), if known."""
+        return self.value(MODE_LABEL_CARD)
+
+    def without(self, keys: Sequence[str]) -> "CameraMode":
+        return CameraMode(tuple(item for item in self.cards if item[0] not in keys),
+                          tuple(item for item in self.shown if item[0] not in keys))
+
+    def differing_keys(self, other: "CameraMode", ignore: Sequence[str] = ()) -> list[str]:
+        """Cards both modes record with different values."""
+        mine, theirs = dict(self.cards), dict(other.cards)
+        return [key for key in (*_SETTING_KEYS, *_MODE_KEYS)
+                if key not in ignore and key in mine and key in theirs and mine[key] != theirs[key]]
+
+    def differences(self, other: "CameraMode", ignore: Sequence[str] = ()) -> list[str]:
+        """Cards both modes record with different values, as 'KEY a vs b'."""
+        return [f"{key} {self.value(key)} vs {other.value(key)}" for key in self.differing_keys(other, ignore)]
+
+    def compatible(self, other: "CameraMode", ignore: Sequence[str] = ()) -> bool:
+        """No card that both record differs; a card only one side records cannot tell them apart."""
+        return not self.differences(other, ignore)
+
+    def label(self) -> str:
+        values = {**dict(self.cards), **dict(self.shown)}
+        parts = []
+        for key, name in (("GAIN", "gain"), ("OFFSET", "offset")):
+            if key in values:
+                parts.append(f"{name} {values[key]}")
+        if "XBINNING" in values or "YBINNING" in values:
+            parts.append(f"bin {values.get('XBINNING', '?')}x{values.get('YBINNING', '?')}")
+        if "NAXIS1" in values or "NAXIS2" in values:
+            parts.append(f"{values.get('NAXIS1', '?')}x{values.get('NAXIS2', '?')} px")
+        for key in ("READOUTM", "READMODE", "HCG", "HDR", "INSTRUME"):
+            if key in values:
+                parts.append(f"{key} {values[key]}")
+        if MODE_LABEL_CARD in values:
+            parts.append(str(values[MODE_LABEL_CARD]))
+        return ", ".join(parts) or "no recorded camera settings"
+
+
+def camera_mode(header: fits.Header) -> CameraMode:
+    """Gain, offset, binning, image size and recorded readout/conversion-gain mode of a frame.
+
+    Read the header with frame_header (or with_frame_mode) to include the
+    HCG/LCG/HDR label from a mode folder or header card.
+    """
+    keys = [key for key in (*_SETTING_KEYS, *_MODE_KEYS) if key in header and header[key] is not None]
+    shown = []
+    for key in keys:
+        if key not in _MODE_KEYS:
+            continue
+        text = str(header[key]).strip()
+        source = MODE_SOURCES.get(str(header.get(MODE_SOURCE_CARD, "")).strip())
+        shown.append((key, f"{text} (from {source})" if key == MODE_LABEL_CARD and source else text))
+    return CameraMode(tuple((key, _mode_value(key, header[key])) for key in keys), tuple(shown))
+
+
+def match_camera_mode(mode: CameraMode, candidates: Sequence[CameraMode],
+                      ignore: Sequence[str] = ()) -> list[CameraMode]:
+    """The candidate modes a frame in ``mode`` may be calibrated with.
+
+    Those compatible with it; when several are, the one identical to it (or,
+    failing that, identical apart from the ``ignore`` cards). More than one
+    result means the frame's own cards cannot tell the candidates apart.
+    """
+    compatible = [candidate for candidate in candidates if mode.compatible(candidate, ignore)]
+    if len(compatible) > 1:
+        for same in ([candidate for candidate in compatible if candidate == mode],
+                     [candidate for candidate in compatible if candidate.without(ignore) == mode.without(ignore)]):
+            if len(same) == 1:
+                return same
+    return compatible
+
+
+def group_by_mode(items: Sequence[tuple[object, fits.Header]]) -> list[tuple[CameraMode, list[object]]]:
+    """Items grouped by the camera mode of their header, in first-seen order.
+
+    When no two groups disagree on a card value (they differ at most in which
+    cards they record), they are one mode, merged as before modes were kept
+    apart. Otherwise each distinct mode is its own group.
+    """
+    groups: dict[CameraMode, list[object]] = {}
+    for item, header in items:
+        groups.setdefault(camera_mode(header), []).append(item)
+    modes = list(groups)
+    if len(modes) > 1 and all(first.compatible(second) for index, first in enumerate(modes) for second in modes[index + 1:]):
+        merged: dict[str, str] = {}
+        shown: dict[str, str] = {}
+        for mode in modes:
+            merged.update(mode.cards)
+            shown.update(mode.shown)
+        order = {key: index for index, key in enumerate((*_SETTING_KEYS, *_MODE_KEYS))}
+        union = CameraMode(tuple(sorted(merged.items(), key=lambda item: order[item[0]])),
+                           tuple(sorted(shown.items(), key=lambda item: order[item[0]])))
+        return [(union, [item for mode in modes for item in groups[mode]])]
+    return list(groups.items())
+
+
+def _mode_slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9.]+", "-", value.lower()).strip("-")[:20]
+
+
+def mode_tags(modes: Sequence[CameraMode]) -> dict[CameraMode, str]:
+    """Short file-name tags naming what tells each mode apart from the others ('' for a single mode)."""
+    unique = list(dict.fromkeys(modes))
+    if len(unique) <= 1:
+        return {mode: "" for mode in unique}
+    differing = {key for key in (*_SETTING_KEYS, *_MODE_KEYS) if len({mode.value(key) for mode in unique}) > 1}
+    tags: dict[CameraMode, str] = {}
+    for mode in unique:
+        parts: list[str] = []
+        for key in (MODE_LABEL_CARD, "HCG", "HDR", "READOUTM", "READMODE", "GAIN", "OFFSET",
+                    "XBINNING", "NAXIS1", "INSTRUME"):
+            pair = {"XBINNING": ("XBINNING", "YBINNING"), "NAXIS1": ("NAXIS1", "NAXIS2")}.get(key, (key,))
+            if not differing.intersection(pair):
+                continue
+            values = [mode.value(name) for name in pair]
+            if key in ("XBINNING", "NAXIS1"):
+                part = ("bin" if key == "XBINNING" else "") + "x".join(value or "na" for value in values)
+            elif values[0] is None:
+                part = f"no{key.lower()}"
+            elif key in ("GAIN", "OFFSET", "HCG", "HDR"):
+                part = f"{key.lower()}{_mode_slug(values[0])}"
+            else:
+                part = _mode_slug(values[0]) or key.lower()
+            if part not in parts:
+                parts.append(part)
+        tag = "_".join(parts) or "mode"
+        candidate, counter = tag, 2
+        while candidate in tags.values():
+            candidate, counter = f"{tag}-{counter}", counter + 1
+        tags[mode] = candidate
+    return tags
 
 
 def _settings_match(first: fits.Header, second: fits.Header) -> bool:
-    """Same gain, offset, binning, size and readout mode where both record them."""
-    for key in _SETTING_KEYS:
-        expected, actual = first.get(key), second.get(key)
-        if expected is not None and actual is not None:
-            try:
-                if not np.isclose(float(expected), float(actual), rtol=1e-4, atol=1e-4):
-                    return False
-            except (TypeError, ValueError):
-                return False
-    for key in _MODE_KEYS:
-        if key in first and key in second and str(first[key]).strip().upper() != str(second[key]).strip().upper():
-            return False
-    return True
+    """Same gain, offset, binning, size and readout/conversion-gain mode where both record them."""
+    return camera_mode(first).compatible(camera_mode(second))
 
 
 def bias_matches(frame: fits.Header, bias: fits.Header) -> bool:
@@ -422,7 +664,7 @@ def create_master_dark(paths: Sequence[Path], log: Log, shape: tuple[int, int] |
             raise ValueError("Light image shape is required when skipping dark calibration")
         log("Dark correction SKIPPED: no darks selected")
         return np.zeros(shape, dtype=np.float32)
-    headers = [fits.getheader(path) for path in paths]
+    headers = [frame_header(path) for path in paths]
     stats: dict = {}
     master = combine_frames(paths, "dark", log, detail, stats=stats)
     if provenance is not None:
@@ -442,12 +684,14 @@ def create_master_dark(paths: Sequence[Path], log: Log, shape: tuple[int, int] |
 
 def create_master_bias(paths: Sequence[Path], log: Log, detail: Log = _quiet,
                        provenance: dict | None = None) -> np.ndarray:
-    """Sigma-clipped mean of bias frames, which must share gain and offset."""
-    headers = [fits.getheader(path) for path in paths]
+    """Sigma-clipped mean of bias frames, which must share one camera mode (camera_mode)."""
+    headers = [frame_header(path) for path in paths]
     for path, header in zip(paths[1:], headers[1:]):
         if not _settings_match(headers[0], header):
+            differences = camera_mode(header).differences(camera_mode(headers[0]))
             raise ValueError(f"Bias frames mix camera settings: {Path(path).name} differs from {Path(paths[0]).name} "
-                             "in gain, offset, binning, size or readout mode. Select one matching bias group.")
+                             f"in gain, offset, binning, size or readout mode ({'; '.join(differences)}). "
+                             "Select one matching bias group.")
     master = combine_frames(paths, "bias", log, detail)
     if provenance is not None:
         provenance.update(_master_cards(headers, "MASTER BIAS"))
@@ -476,12 +720,135 @@ def scale_master_dark(master_dark: np.ndarray, master_bias: np.ndarray, factor: 
     return (master_bias + (master_dark - master_bias) * np.float32(factor)).astype(np.float32)
 
 
+# A dark group "saw light" when its signal above bias grows this many times
+# faster than the cleanest group's (and by this much), with structure.
+DARK_LEAK_RATE_RATIO = 4.0
+DARK_LEAK_MIN_RATE = 1.0          # ADU per second above the cleanest group
+DARK_LEAK_MIN_STRUCTURE = 5.0     # ADU, 2-98% range of the 64-px block map
+DARK_LEAK_STRUCTURE_SIGMA = 20.0  # ... and this many times the block-map noise
+DARK_LEAK_MAX_TEMP_DIFF = 2.0     # C: rates are compared only at nearly equal sensor temperature
+_LEAK_BLOCK = 64
+
+
+def dark_signal_structure(master_dark: np.ndarray, master_bias: np.ndarray) -> tuple[float, float, float]:
+    """Median signal above bias, and the 2-98% range and noise of its 64-px block-median map (ADU)."""
+    signal = np.asarray(master_dark, dtype=np.float32) - np.asarray(master_bias, dtype=np.float32)
+    height, width = signal.shape
+    rows, columns = height // _LEAK_BLOCK, width // _LEAK_BLOCK
+    if rows < 2 or columns < 2:
+        return float(np.median(signal)), 0.0, 0.0
+    blocks = np.median(signal[:rows * _LEAK_BLOCK, :columns * _LEAK_BLOCK]
+                       .reshape(rows, _LEAK_BLOCK, columns, _LEAK_BLOCK).swapaxes(1, 2)
+                       .reshape(rows, columns, -1), axis=2)
+    # Noise of a block median, from the pixel noise (neighbouring-pixel differences
+    # are blind to smooth structure, whatever its scale against the blocks).
+    differences = np.diff(signal[::4], axis=1)[:, ::2].ravel()
+    pixel_sigma = 1.4826 * float(np.median(np.abs(differences - np.median(differences)))) / np.sqrt(2.0)
+    noise = 1.2533 * pixel_sigma / _LEAK_BLOCK
+    return float(np.median(blocks)), float(np.subtract(*np.percentile(blocks, [98, 2]))), noise
+
+
+def remove_dark_light(master_dark: np.ndarray, master_bias: np.ndarray, thermal_level: float) -> np.ndarray:
+    """The master dark without the light that leaked into it.
+
+    The leaked light is smooth: its 64-px block medians above bias are
+    interpolated to every pixel and replaced by a uniform thermal level. Hot
+    pixels and the pixel-to-pixel pattern, which a dark is for, are kept at
+    their own exposure (scaling a shorter dark up would multiply its noise).
+    """
+    from scipy.ndimage import map_coordinates
+    dark = np.asarray(master_dark, dtype=np.float32)
+    signal = dark - np.asarray(master_bias, dtype=np.float32)
+    height, width = signal.shape
+    rows, columns = max(height // _LEAK_BLOCK, 1), max(width // _LEAK_BLOCK, 1)
+    blocks = np.median(signal[:rows * _LEAK_BLOCK, :columns * _LEAK_BLOCK]
+                       .reshape(rows, _LEAK_BLOCK, columns, _LEAK_BLOCK).swapaxes(1, 2)
+                       .reshape(rows, columns, -1), axis=2)
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    smooth = map_coordinates(blocks.astype(np.float32), [(yy + 0.5) / _LEAK_BLOCK - 0.5, (xx + 0.5) / _LEAK_BLOCK - 0.5],
+                             order=1, mode="nearest")
+    return (dark - smooth + np.float32(thermal_level)).astype(np.float32)
+
+
+def find_light_leaked_darks(groups: Sequence[tuple[float | None, np.ndarray, fits.Header]],
+                            master_bias: np.ndarray) -> dict[int, dict[str, float]]:
+    """Dark groups (exposure, master, header) that saw light, by index, with the clean group to rebuild them from.
+
+    Thermal dark current builds at one rate whatever the exposure, and is
+    nearly uniform across the sensor (hot pixels and edge glow aside). Light
+    reaching the sensor while darks are taken (a cap that is not light-tight,
+    a lit room, a gap at the filter wheel) adds signal at its own rate and in
+    a lumpy, flat-field-like pattern; subtracting such a dark stamps a
+    negative copy of that pattern on every light, which no background model
+    removes afterwards. A group counts as leaked when its rate above bias is
+    at least 4x, and 1 ADU/s more than, the cleanest group's at nearly the same
+    temperature, and its signal has large-scale structure (at least 5 ADU and
+    20x its noise). A uniform pedestal difference or amp glow fails one test
+    or the other.
+    """
+    measured = []
+    for exposure, master, header in groups:
+        if not exposure or exposure <= 0 or master is None or master.shape != master_bias.shape:
+            measured.append(None)
+            continue
+        level, structure, noise = dark_signal_structure(master, master_bias)
+        temperature = header.get("CCD-TEMP") if header is not None else None
+        measured.append({"exposure": float(exposure), "rate": level / float(exposure), "structure": structure,
+                         "noise": noise, "temperature": float(temperature) if temperature is not None else None})
+    usable = [index for index, item in enumerate(measured) if item is not None]
+    if len(usable) < 2:
+        return {}
+    clean = min(usable, key=lambda index: measured[index]["rate"])
+    base = measured[clean]
+    leaked = {}
+    for index in usable:
+        item = measured[index]
+        if index == clean:
+            continue
+        if (item["temperature"] is not None and base["temperature"] is not None
+                and abs(item["temperature"] - base["temperature"]) > DARK_LEAK_MAX_TEMP_DIFF):
+            continue
+        faster = (item["rate"] >= DARK_LEAK_RATE_RATIO * max(base["rate"], 0.0)
+                  and item["rate"] - base["rate"] >= DARK_LEAK_MIN_RATE)
+        lumpy = (item["structure"] >= DARK_LEAK_MIN_STRUCTURE
+                 and item["structure"] >= DARK_LEAK_STRUCTURE_SIGMA * max(item["noise"], 1e-6))
+        if faster and lumpy:
+            leaked[index] = {"exposure": item["exposure"], "rate": item["rate"], "structure": item["structure"],
+                             "clean_index": clean, "clean_exposure": base["exposure"], "clean_rate": base["rate"]}
+    return leaked
+
+
+def _one_mode(header: fits.Header, path: Path, candidates: list[tuple[object, fits.Header]],
+              what: str, ambiguous: list[str] | None = None) -> list[tuple[object, fits.Header]]:
+    """Candidates (each compatible with the frame) if they share one camera mode.
+
+    Candidates of two conflicting modes can both suit the frame only when the
+    frame records neither a mode folder nor the card that tells them apart.
+    Then none is used: with ``ambiguous`` the modes are noted there, otherwise
+    the frame is refused.
+    """
+    groups = group_by_mode([(candidate, candidate[1]) for candidate in candidates])
+    if len(groups) <= 1:
+        return candidates
+    modes = " | ".join(mode.mode_label or mode.label() for mode, _ in groups)
+    if ambiguous is not None:
+        ambiguous.append(f"{Path(path).name} ({what}: {modes})")
+        return []
+    raise ValueError(
+        f"{Path(path).name} ({camera_mode(header).label()}) matches {what} of several camera modes "
+        f"({'; '.join(mode.label() for mode, _ in groups)}): neither a mode folder nor its header tells them "
+        f"apart. Put each mode's frames in a folder named {', '.join(MODE_LABELS[:-1])} or {MODE_LABELS[-1]} "
+        "(e.g. Flats/HCG/, DarkFlats/HCG/), or select only the frames of the flat's own mode.")
+
+
 def create_master_flat(
     paths: Sequence[Path], master_dark: np.ndarray, log: Log,
     *, dark_paths: Sequence[Path] = (), provenance: dict | None = None,
     dark_flat_paths: Sequence[Path] = (), masters_dir: Path | None = None,
     detail: Log = _quiet, master_bias: np.ndarray | None = None,
     bias_header: fits.Header | None = None, invalid_pixels: list | None = None,
+    light_darks: Sequence[tuple[np.ndarray, Sequence[Path]]] | None = None,
+    biases: Sequence[tuple[np.ndarray, fits.Header]] | None = None,
 ) -> np.ndarray:
     """Normalize flats individually; their exposure need not match the lights.
 
@@ -490,6 +857,14 @@ def create_master_flat(
     master bias with the flat's gain and offset. Otherwise the explicit
     uncorrected-flat fallback is kept and logged. ``invalid_pixels``, when
     given, receives the mask of non-positive pixels that were reset to 1.
+
+    Every match is within the flat's camera mode (camera_mode, including the
+    readout mode and an HCG/LCG/HDR mode folder). ``light_darks`` (master,
+    frames) and ``biases`` (master, header), one per camera mode, replace
+    ``master_dark``/``dark_paths`` and ``master_bias``/``bias_header`` as the
+    candidates. A flat that cannot tell two modes' dark flats apart is
+    refused; with two modes' light darks or biases it uses neither, with a
+    warning (the uncorrected-flat fallback).
     """
     if provenance is not None:
         provenance.update(FLATVER=FLAT_CALIBRATION_VERSION, FLATDCOR="NONE", FLATNORM="PERFRAME",
@@ -497,24 +872,36 @@ def create_master_flat(
     if not paths:
         log("Flat correction SKIPPED: no flats selected")
         return np.ones_like(master_dark)
-    if master_bias is not None and master_bias.shape != master_dark.shape:
-        raise ValueError("Master bias shape does not match the light frames")
-    dark_headers = [fits.getheader(path) for path in dark_paths]
-    dark_flat_headers = [(Path(p), fits.getheader(p)) for p in dark_flat_paths]
+    if biases is None:
+        biases = [(master_bias, bias_header)] if master_bias is not None and bias_header is not None else []
+    for bias, _ in biases:
+        if bias.shape != master_dark.shape:
+            raise ValueError("Master bias shape does not match the light frames")
+    if light_darks is None:
+        light_darks = [(master_dark, dark_paths)]
+    dark_sets = [(master, [frame_header(p) for p in members]) for master, members in light_darks if members]
+    dark_flat_headers = [(Path(p), frame_header(p)) for p in dark_flat_paths]
     matched_masters: dict[tuple[Path, ...], np.ndarray] = {}
     corrections: list[np.ndarray | None] = []
     levels: list[float] = []
     sources: list[str] = []
+    ambiguous: list[str] = []
     stride = _sample_stride(master_dark.shape)
     for path in paths:
         path = Path(path)
-        header = fits.getheader(path)
+        header = frame_header(path)
         with ExitStack() as stack:
             reader = _RowReader(path, stack)
             if reader.shape != master_dark.shape:
                 raise ValueError(f"Flat frame shape mismatch: {path}")
             sample = reader.sample(stride)
-        matching = tuple(p for p, h in dark_flat_headers if _flat_dark_matches(header, h))
+        matching = tuple(p for p, h in _one_mode(header, path, [(p, h) for p, h in dark_flat_headers
+                                                                if _flat_dark_matches(header, h)], "dark flats"))
+        light_dark = [] if matching else _one_mode(
+            header, path, [(master, hs[0]) for master, hs in dark_sets
+                           if all(_flat_dark_matches(header, h) for h in hs)], "light darks", ambiguous)
+        bias = [] if matching or light_dark else _one_mode(
+            header, path, [(b, h) for b, h in biases if bias_matches(header, h)], "master biases", ambiguous)
         if dark_flat_paths and not matching:
             raise ValueError(f"No matching dark flat for {path.name} (exposure {_exposure(header)} s). "
                              "Dark flats must match each flat's exposure, image size and recorded gain, offset, binning, readout mode and temperature. "
@@ -529,16 +916,16 @@ def create_master_flat(
                     from .fitsio import write_fits
                     import hashlib
                     key = hashlib.sha256('\n'.join(str(p.resolve()) for p in matching).encode()).hexdigest()[:12]
-                    h = fits.getheader(matching[0]).copy()
-                    h.update(_master_cards([fits.getheader(p) for p in matching], 'MASTER DARK FLAT'))
+                    h = frame_header(matching[0]).copy()
+                    h.update(_master_cards([frame_header(p) for p in matching], 'MASTER DARK FLAT'))
                     write_fits(masters_dir / f'master_dark_flat_{key}.fits', correction, h)
             correction = matched_masters[matching]
             source, correction_label = "DARKFLAT", f"minus matched dark-flat group ({len(matching)} frame(s))"
-        elif bool(dark_headers) and all(_flat_dark_matches(header, dark) for dark in dark_headers):
-            correction = master_dark
+        elif light_dark:
+            correction = light_dark[0][0]
             source, correction_label = "LIGHTDARK", "minus light master dark (matching exposure/settings)"
-        elif master_bias is not None and bias_header is not None and bias_matches(header, bias_header):
-            correction = master_bias
+        elif bias:
+            correction = bias[0][0]
             source, correction_label = "BIAS", "minus master bias (no matching dark flat or dark; gain/offset match)"
         else:
             correction = None
@@ -571,6 +958,12 @@ def create_master_flat(
         log(f"WARNING: {len(paths)-corrected}/{len(paths)} flat frame(s) normalized without dark/bias subtraction: "
             "no matching dark exposure/settings or bias available. Flat exposures may differ from lights; "
             "the light master dark was not subtracted or scaled for unmatched flats.")
+    if ambiguous:
+        shown = "; ".join(ambiguous[:3]) + (f"; and {len(ambiguous) - 3} more" if len(ambiguous) > 3 else "")
+        log(f"WARNING: {len(ambiguous)} flat check(s) found a dark or bias in more than one camera mode and used "
+            f"neither, since the flat's path has no HCG/LCG/HDR folder and its header names no mode: {shown}. "
+            "Put the flats in a folder named for the mode they were taken in (e.g. Flats/HCG/R/) to have that "
+            "mode's bias subtracted.")
     if provenance is not None:
         used = [name for name in ("LIGHTDARK", "BIAS") if name in sources]
         provenance["FLATDCOR"] = "MATCHED" if corrected == len(paths) else "PARTIAL" if corrected else "NONE"
@@ -862,50 +1255,107 @@ def fit_dark_scale(light: np.ndarray, master_dark: np.ndarray, flat: np.ndarray 
 
 def validate_calibration_metadata(darks: Sequence[Path], flats: Sequence[Path], lights: Sequence[Path], log: Log,
                                   dark_flats: Sequence[Path] = (), *, allow_dark_scaling: bool = False,
-                                  allow_offset_shift: bool = False) -> None:
+                                  allow_offset_shift: bool = False, per_mode_masters: bool = False) -> None:
     """Validate light-dark matching; flats have their own exposure and offset.
 
-    With ``allow_dark_scaling`` (bias-subtracted darks scaled per light) a
-    different dark exposure is accepted; gain, offset and binning must match.
-    With ``allow_offset_shift`` a different offset is accepted (the dark is
-    later shifted to the lights' pedestal); gain and binning must still match.
+    Darks are matched to lights only within one camera mode (camera_mode:
+    gain, offset, binning, image size and, where recorded, the readout and
+    conversion-gain mode, with the HCG/LCG/HDR folder-name fallback). With
+    ``per_mode_masters`` (the caller builds master darks per mode, as
+    run_calibration_pipeline does) the darks may span several modes and each
+    light needs darks in its own; otherwise all darks must share one mode,
+    since they become one master.
+
+    Darks may come in several exposures (one master dark is built per
+    exposure, e.g. short frames for star cores beside long frames); every light
+    must match one of its mode's. With ``allow_dark_scaling`` (bias-subtracted
+    darks scaled per light) other light exposures are accepted; the rest of
+    the mode must match. With ``allow_offset_shift`` a different offset is
+    accepted (the dark is later shifted to the lights' pedestal).
     """
     if not darks:
         if flats and not dark_flats:
             log("Flat normalization uses raw flats unless a matching master bias is available")
         return
-    reference = fits.getheader(darks[0])
-    temperatures: dict[str, list[float]] = {"dark": [], "light": []}
-    for label, paths in (("dark", darks), ("light", lights)):
-        for path in paths:
-            header = fits.getheader(path)
-            for key in ("EXPTIME", "GAIN", "OFFSET", "XBINNING", "YBINNING"):
-                if key == "EXPTIME" and allow_dark_scaling and label == "light":
-                    continue
-                if key == "OFFSET" and allow_offset_shift and label == "light":
-                    continue
-                expected, actual = (_exposure(reference), _exposure(header)) if key == "EXPTIME" else (reference.get(key), header.get(key))
-                if expected is not None and actual is not None and not np.isclose(float(expected), float(actual), rtol=1e-4, atol=1e-4):
-                    remedy = {
-                        "OFFSET": " Or enable 'Shift darks to the light offset' (needs bias frames or dark flats taken at the lights' offset).",
-                        "EXPTIME": " Or enable dark scaling (needs bias frames at the darks' gain and offset).",
-                    }.get(key, "") if label == "light" else ""
-                    raise ValueError(f"Incompatible {label} calibration: {path.name} has {key}={actual}, dark has {expected}. "
-                                     "Use matching calibration frames, or disable the incompatible correction and choose a new output directory."
-                                     + remedy)
-            try:
-                temperatures[label].append(float(header["CCD-TEMP"]))
-            except (KeyError, TypeError, ValueError):
-                pass
-    if temperatures["dark"] and temperatures["light"]:
-        dark_temp = float(np.median(temperatures["dark"]))
-        mismatched = [t for t in temperatures["light"] if abs(t - dark_temp) > 1.0]
+    groups = group_by_mode([((Path(path), header), header) for path, header in
+                            ((path, frame_header(path)) for path in darks)])
+    if len(groups) > 1 and not per_mode_masters:
+        (first, first_items), (other, other_items) = groups[0], groups[1]
+        raise ValueError(
+            f"Incompatible dark calibration: {other_items[0][0].name} differs from {first_items[0][0].name} in camera "
+            f"mode ({'; '.join(other.differences(first))}). All darks become one master dark here; select the darks "
+            "of one camera mode (gain, offset, binning, image size and readout/conversion-gain mode).")
+    modes = [mode for mode, _ in groups]
+    several = len(modes) > 1
+    exposures = {mode: sorted({round(value, 6) for value in (_exposure(header) for _, header in items)
+                               if value is not None}) for mode, items in groups}
+    dark_temperatures = {mode: [value for value in (_temperature(header) for _, header in items) if value is not None]
+                         for mode, items in groups}
+    light_temperatures: dict[CameraMode, list[float]] = {}
+    ignore = ("OFFSET",) if allow_offset_shift else ()
+
+    def check_exposure(name: str, actual: float | None, mode: CameraMode | None) -> None:
+        available = exposures[mode] if mode is not None else sorted({value for values in exposures.values()
+                                                                    for value in values})
+        if (allow_dark_scaling or actual is None or not available
+                or any(np.isclose(actual, value, rtol=1e-4, atol=1e-4) for value in available)):
+            return
+        where = f" in camera mode {mode.label()}" if several and mode is not None else ""
+        raise ValueError(
+            f"Incompatible light calibration: {name} has EXPTIME={actual:g}, darks{where} have "
+            f"{', '.join(f'{value:g}' for value in available)} s. Add darks at {actual:g} s{where and ' in that mode'} "
+            f"(one master dark is built per {'camera mode and ' if several else ''}exposure), or enable dark "
+            "scaling (needs bias frames at the darks' gain and offset). Choose a new output directory after "
+            "changing darks.")
+
+    for path in lights:
+        header = frame_header(path)
+        name, mode, actual = Path(path).name, camera_mode(header), _exposure(header)
+        if not several:
+            check_exposure(name, actual, None)
+        matches = match_camera_mode(mode, modes, ignore)
+        if not matches and not several:
+            key = mode.differing_keys(modes[0], ignore)[0]
+            remedy = (" Or enable 'Shift darks to the light offset' (needs bias frames or dark flats taken at the "
+                      "lights' offset)." if key == "OFFSET" else "")
+            raise ValueError(
+                f"Incompatible light calibration: {name} has {key}={mode.value(key)}, dark has {modes[0].value(key)}: "
+                f"no darks were taken in the light's camera mode ({mode.label()})"
+                f"{'' if actual is None else f' at {actual:g} s'}, and darks are never used across camera modes. "
+                "Use matching calibration frames, or disable the incompatible correction and choose a new output "
+                "directory." + remedy)
+        if not matches:
+            closest = min(modes, key=lambda candidate: len(mode.differences(candidate, ignore)))
+            raise ValueError(
+                f"Incompatible light calibration: {name} ({'exposure unknown' if actual is None else f'{actual:g} s'}) "
+                f"was taken in camera mode {mode.label()}, and no darks were taken in that mode (nearest: "
+                f"{closest.label()}, differing in {'; '.join(mode.differences(closest, ignore))}). Add "
+                f"{'' if actual is None else f'{actual:g} s '}darks in that mode: darks are never used across camera "
+                "modes (gain, offset, binning, image size, readout or conversion-gain mode). Choose a new output "
+                "directory after changing darks.")
+        if len(matches) > 1:
+            raise ValueError(
+                f"Incompatible light calibration: {name} ({mode.label()}) matches darks of several camera modes "
+                f"({' | '.join(candidate.label() for candidate in matches)}): its header does not record what tells "
+                f"them apart. Put each mode's lights and darks in folders named {', '.join(MODE_LABELS[:-1])} "
+                f"or {MODE_LABELS[-1]} (e.g. Lights/HCG/, Darks/HCG/), or calibrate each mode separately.")
+        if several:
+            check_exposure(name, actual, matches[0])
+        temperature = _temperature(header)
+        if temperature is not None:
+            light_temperatures.setdefault(matches[0], []).append(temperature)
+    for mode, lights_temps in light_temperatures.items():
+        if not dark_temperatures[mode]:
+            continue
+        dark_temp = float(np.median(dark_temperatures[mode]))
+        mismatched = [t for t in lights_temps if abs(t - dark_temp) > 1.0]
+        whose = f"the {mode.label()} darks'" if several else "the darks'"
         if mismatched and allow_dark_scaling:
-            log(f"Dark scaling: {len(mismatched)}/{len(temperatures['light'])} light(s) were taken more than 1 C "
-                f"from the darks' {dark_temp:.1f} C; their bias-subtracted dark is scaled by temperature.")
+            log(f"Dark scaling: {len(mismatched)}/{len(lights_temps)} light(s) were taken more than 1 C "
+                f"from {whose} {dark_temp:.1f} C; their bias-subtracted dark is scaled by temperature.")
         elif mismatched:
             # Dark current, and hot-pixel amplitude in particular, depends
             # strongly on temperature, so residual hot pixels may remain.
-            log(f"WARNING: {len(mismatched)}/{len(temperatures['light'])} light(s) were taken more than 1 C "
-                f"from the darks' {dark_temp:.1f} C (lights span {min(temperatures['light']):.1f} to "
-                f"{max(temperatures['light']):.1f} C); hot pixels may not subtract cleanly in those frames.")
+            log(f"WARNING: {len(mismatched)}/{len(lights_temps)} light(s) were taken more than 1 C "
+                f"from {whose} {dark_temp:.1f} C (lights span {min(lights_temps):.1f} to "
+                f"{max(lights_temps):.1f} C); hot pixels may not subtract cleanly in those frames.")

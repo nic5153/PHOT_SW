@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 WEB = Path(__file__).resolve().parents[1] / "web"
-SCRIPTS = ("stretch.js", "app.js", "review.js", "survey.js")
+SCRIPTS = ("stretch.js", "app.js", "review.js", "survey.js", "calib_inspect.js")
 # Element IDs the UI exposed before the redesign; app.js and users' muscle memory depend on them.
 LEGACY_IDS = """
 engine-label version demo-button scan-button scan-output-button resume-button stop-button archive-button
@@ -35,6 +35,9 @@ survey-process survey-start survey-stop survey-status survey-pending survey-resu
 period-search-options period-verdict period-links finder-image finder-summary transit-options transit-planet
 transit-lookup transit-period transit-t0 transit-t14 transit-depth transit-ars transit-b transit-rstar transit-u1
 transit-u2 transit-baseline transit-airmass transit-decorrelate transit-exclude-sky transit-lookup-status
+imaging-view imaging-view-field dso-process-panel proc-crop proc-background proc-color proc-ha proc-lrgb proc-noise
+proc-sharpen proc-stars proc-scnr proc-run proc-status
+proc-deconv proc-deconv-iter proc-starless proc-halo proc-star-colour stack-drizzle stack-pixfrac
 """.split()
 
 
@@ -59,6 +62,7 @@ class UiStaticTests(unittest.TestCase):
             used = set(re.findall(r'\$\("([a-z0-9-]+)"\)', source))
             used |= set(re.findall(r"getElementById\('([a-z0-9-]+)'\)", source))
             used |= set(re.findall(r'getElementById\("([a-z0-9-]+)"\)', source))
+            used |= set(re.findall(r'\bel\("([a-z0-9-]+)"\)', source))  # calib_inspect.js
             # survey.js maps settings to inputs in a table rather than with $().
             used |= set(re.findall(r'\["(survey-[a-z0-9-]+)"', source))
             missing = sorted(used - known)

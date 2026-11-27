@@ -22,9 +22,16 @@ def integration_summary(frames, *, reviewed=False):
             group['seconds'] += exposure
             if accepted:
                 group['accepted_seconds'] += exposure
+            counts = group.setdefault('_exposures', {}).setdefault(round(exposure, 4), [0, 0])
+            counts[0] += 1
+            counts[1] += int(accepted)
         else:
             group['missing_exposures'] += 1
             group['accepted_missing_exposures'] += int(accepted)
     rows = [groups[k] for k in sorted(groups)]
+    for row in rows:
+        # Several exposure lengths in one filter (short frames for star cores) are HDR-merged in DSO stacks.
+        row['exposures'] = [dict(exposure=value, lights=counts[0], accepted_lights=counts[1])
+                            for value, counts in sorted(row.pop('_exposures', {}).items())]
     totals = {key: sum(row[key] for row in rows) for key in ('lights','seconds','missing_exposures','accepted_lights','accepted_seconds','accepted_missing_exposures')}
     return dict(filters=rows, total=totals, reviewed=reviewed)

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from neon_photometry import server, wcs_solver
+from neon_photometry import watermark as wm
 
 
 class LinuxPlateSolverTest(unittest.TestCase):
@@ -86,6 +87,21 @@ class LinuxBrowserTest(unittest.TestCase):
         run.assert_not_called()
         popen.assert_not_called()
         printed.assert_called_once_with(f"Open {self.address} in your browser")
+
+
+class LinuxFontTest(unittest.TestCase):
+    def test_fonts_in_nested_linux_folders_are_found_regardless_of_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            nested = Path(directory) / "truetype" / "office"
+            nested.mkdir(parents=True)
+            (nested / "pertili.ttf").write_bytes(b"")
+            wm._font_index.cache_clear()
+            try:
+                with mock.patch.object(wm, "_font_dirs", return_value=[Path(directory) / "missing", Path(directory)]):
+                    self.assertEqual(wm._find_font("PERTILI.TTF"), nested / "pertili.ttf")
+                    self.assertIsNone(wm._find_font("CASTELAR.TTF"))
+            finally:
+                wm._font_index.cache_clear()
 
 
 if __name__ == "__main__":

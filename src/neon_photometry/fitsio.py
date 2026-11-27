@@ -74,12 +74,26 @@ def write_fits(
     )
 
 
+_SCALE_KEYS = ("CD1_1", "CD1_2", "CD2_1", "CD2_2", "CDELT1", "CDELT2")
+# A solved image's pixel scale; capture programs that write only the mount's
+# pointing (CTYPE, CRVAL, CRPIX and no scale) leave astropy's default of
+# 1 degree per pixel, which is not a plate solution.
+MAX_PIXEL_SCALE_DEG = 0.5
+
+
 def header_has_wcs(header: fits.Header) -> bool:
+    """True for a real celestial WCS: projection, reference point and a plausible pixel scale."""
+    if not any(key in header for key in _SCALE_KEYS):
+        return False
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
             wcs = WCS(header)
-        return bool(wcs.has_celestial)
+            if not wcs.has_celestial:
+                return False
+            from astropy.wcs.utils import proj_plane_pixel_scales
+            scales = proj_plane_pixel_scales(wcs.celestial)
+        return bool(np.all(np.isfinite(scales)) and np.all(scales > 0) and np.all(scales < MAX_PIXEL_SCALE_DEG))
     except Exception:
         return False
 
@@ -91,7 +105,7 @@ def header_has_wcs_hint(header: fits.Header) -> bool:
     return (
         ("RA" in ctype1 and "DEC" in ctype2)
         or ("DEC" in ctype1 and "RA" in ctype2)
-    ) and "CRPIX1" in header and "CRPIX2" in header
+    ) and "CRPIX1" in header and "CRPIX2" in header and any(key in header for key in _SCALE_KEYS)
 
 
 def observation_jd(header: fits.Header) -> float | None:
@@ -321,21 +335,62 @@ def infer_frame_type(path: Path, header: fits.Header) -> str:
     return "unclassified"
 
 
-def discover_fits(root: Path, *, exclude_roots=(), exclude_generated=False) -> list[FrameRecord]:
+def discover_fits(root: Path, *, exclude_roots=(), exclude_generated=False,
+                  include_archives: bool = True) -> list[FrameRecord]:
+    """FITS frames under ``root``; with ``include_archives`` also the frames inside raw-frame tarballs.
+
+    A frame in a tarball is listed as ``<archive>::<member>`` with its header
+    read from the tarball; calibration extracts it when a run needs it.
+    """
     if not root.exists():
         raise FileNotFoundError(f"Data directory does not exist: {root}")
+    from .archives import is_archive
     excluded = [Path(p).resolve() for p in exclude_roots if p]
-    files = []
+    files, archives = [], []
     for directory, subdirs, names in os.walk(root):
         folder = Path(directory)
         if any(folder.resolve().is_relative_to(p) for p in excluded) or (exclude_generated and any(n in names for n in ('calibration_manifest.json', 'calibration_inputs.json'))):
             subdirs[:] = []
             continue
         files.extend(folder/name for name in names if Path(name).suffix.lower() in FITS_SUFFIXES)
+        if include_archives:
+            archives.extend(folder / name for name in names if is_archive(name))
     files.sort(key=frame_sort_key)
     workers = min(16, max(4, (os.cpu_count() or 4) * 2))
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        return list(executor.map(_stage_fits_file, files))
+        records = list(executor.map(_stage_fits_file, files))
+        archived = [record for group in executor.map(_archive_records, sorted(archives)) for record in group]
+    if not archived:
+        return records
+    return sorted(records + archived, key=lambda record: frame_sort_key(Path(record.path)))
+
+
+def _archive_records(archive: Path) -> list[FrameRecord]:
+    """Records of the FITS frames inside a raw-frame tarball, classified by member path and header."""
+    from .archives import archive_frame_headers, member_path
+    archive = archive.resolve()
+    records = []
+    for member, header in archive_frame_headers(archive):
+        path = member_path(archive, member)
+        if header is None:
+            records.append(FrameRecord(path=path, frame_type="invalid"))
+            continue
+        # Folder names inside the tarball (Lights/, Darks/...) classify the frame like on disk.
+        records.append(_record_from_header(path, archive.parent.joinpath(*member.split("/")), header))
+    return records
+
+
+def _record_from_header(path: str, location: Path, header: fits.Header) -> FrameRecord:
+    naxis1, naxis2 = int(header.get("NAXIS1", 0) or 0), int(header.get("NAXIS2", 0) or 0)
+    return FrameRecord(
+        path=path,
+        frame_type=infer_frame_type(location, header),
+        exposure=float(header.get('EXPTIME', header.get('EXPOSURE'))) if ('EXPTIME' in header or 'EXPOSURE' in header) else None,
+        filter_name=str(header["FILTER"]) if "FILTER" in header else None,
+        date_obs=str(header["DATE-OBS"]) if "DATE-OBS" in header else None,
+        shape=(naxis2, naxis1) if naxis1 > 0 and naxis2 > 0 else None,
+        has_wcs=header_has_wcs_hint(header),
+    )
 
 
 def _stage_fits_file(path: Path) -> FrameRecord:

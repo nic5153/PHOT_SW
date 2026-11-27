@@ -14,6 +14,8 @@ from scipy.spatial import cKDTree
 
 from . import dia
 from .archive import sync_tree_to_archive
+from .archives import RAW_EXTRACTION_DIR, extracted_inputs, is_member_path
+from .archives import resolve as resolve_archive_path
 from .alignment import ALIGNMENT_VERSION, FrameAlignment, apply_alignment, estimate_alignment, prepare_translation_reference
 from .calibration import (
     calibrate_light,
@@ -1642,6 +1644,23 @@ def run_pipeline(
     log: Log = print,
     progress: Progress = lambda _: None,
 ) -> dict[str, object]:
+    """Calibrate, align and measure in one pass; frames given as ``<tarball>::<member>`` are extracted for the run."""
+    roles = [role for role in ("darks", "flats", "dark_flats", "biases", "lights") if hasattr(config, role)]
+    inputs = [path for role in roles for path in getattr(config, role)]
+    if not any(is_member_path(path) for path in inputs):
+        return _run_pipeline(config, log, progress)
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    with extracted_inputs(inputs, config.output_dir / RAW_EXTRACTION_DIR, log) as mapping:
+        staged = replace(config, **{role: [resolve_archive_path(path, mapping) for path in getattr(config, role)]
+                                    for role in roles})
+        return _run_pipeline(staged, log, progress)
+
+
+def _run_pipeline(
+    config: PipelineConfig,
+    log: Log = print,
+    progress: Progress = lambda _: None,
+) -> dict[str, object]:
     if not config.lights:
         raise ValueError("At least one light frame is required")
     config.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1881,6 +1900,25 @@ def run_aligned_photometry(
     log: Log = print,
     progress: Progress = lambda _: None,
 ) -> dict[str, object]:
+    """Photometry of aligned exposures; raw lights kept in tarballs are extracted for the run's saturation guard."""
+    manifest_path = config.output_dir / "calibration_manifest.json"
+    frames = json.loads(manifest_path.read_text()).get("frames", []) if manifest_path.exists() else []
+    measured = {str(Path(path).resolve()) for path in config.lights}
+    archived = [frame["source"] for frame in frames
+                if frame.get("source") and is_member_path(frame["source"])
+                and frame.get("aligned") and str(Path(frame["aligned"]).resolve()) in measured]
+    if not archived:
+        return _run_aligned_photometry(config, log, progress)
+    with extracted_inputs(archived, config.output_dir / RAW_EXTRACTION_DIR, log) as raw_files:
+        return _run_aligned_photometry(config, log, progress, raw_files)
+
+
+def _run_aligned_photometry(
+    config: PipelineConfig,
+    log: Log = print,
+    progress: Progress = lambda _: None,
+    raw_files: dict[str, Path] | None = None,
+) -> dict[str, object]:
     if not config.lights:
         raise ValueError("At least one aligned light frame is required")
     config.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1922,7 +1960,7 @@ def run_aligned_photometry(
         resolved_targets, resolved_comparisons, blends = _blend_map(
             source_lock_frame, resolved_targets, resolved_comparisons, log)
     raw_sources = {
-        str(Path(frame["aligned"]).resolve()): Path(frame["source"])
+        str(Path(frame["aligned"]).resolve()): resolve_archive_path(frame["source"], raw_files or {})
         for frame in reviewed_manifest.get("frames", [])
         if frame.get("aligned") and frame.get("source")
     }

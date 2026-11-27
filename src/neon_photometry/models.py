@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+import re
 from typing import Any
 
 
@@ -105,6 +106,14 @@ class CalibrationConfig:
     dark_optimization: bool = False
     dark_scaling: bool = False
     cosmetic_correction: bool | None = None
+    # Which filter each flat calibrates, by the filter name it was recorded
+    # under: "labelled", or a swap ("swap_rg", "swap_gb", "swap_rb") for flats
+    # taken while the filter wheel's slot names were swapped relative to the
+    # lights. Optionally only for flats from observing nights in a range
+    # (YYYY-MM-DD, inclusive).
+    flat_filter_map: str = "labelled"
+    flat_map_from: str | None = None
+    flat_map_until: str | None = None
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "CalibrationConfig":
@@ -128,6 +137,9 @@ class CalibrationConfig:
             dark_scaling=bool(value.get("dark_scaling", False)),
             cosmetic_correction=(None if value.get("cosmetic_correction") is None
                                  else bool(value.get("cosmetic_correction"))),
+            flat_filter_map=str(value.get("flat_filter_map") or "labelled").strip().lower(),
+            flat_map_from=observing_night_text(value.get("flat_map_from")),
+            flat_map_until=observing_night_text(value.get("flat_map_until")),
         )
         config.validate()
         return config
@@ -136,6 +148,18 @@ class CalibrationConfig:
         if not self.lights:
             raise ValueError("At least one light frame is required")
         self.workflow_mode = normalize_science_preset(self.workflow_mode)
+        if self.flat_map_from and self.flat_map_until and self.flat_map_from > self.flat_map_until:
+            raise ValueError(f"The flat swap's night range is reversed: {self.flat_map_from} is after {self.flat_map_until}.")
+
+
+def observing_night_text(value: Any) -> str | None:
+    """A YYYY-MM-DD observing-night date, or None when blank."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise ValueError(f"Observing nights are dates like 2026-11-10, not {text!r}.")
+    return text
 
 
 @dataclass

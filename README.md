@@ -72,6 +72,432 @@ frame-quality review controls. **Apply Review & Build Color** then writes
 reviewed per-channel stacks and an LRGB preview without running the science RMS
 scout or any photometry analysis.
 
+### Hα (HaRGB / HaLRGB)
+
+Hα frames are a channel of their own. The FILTER keyword or folder name may read
+`Ha`, `H-alpha`, `Halpha`, `Hα` or carry a bandwidth such as `Ha 7nm`; all map
+to `HA`, and Hα lights are calibrated with Hα flats. Frame-quality review compares
+Hα frames only with other Hα frames of the same exposure.
+
+The colour combine adds Hα to red (and to luminance when there is an L stack):
+
+1. The Hα filter also passes a thin slice of continuum. Stars are almost pure
+   continuum, so the median Hα / R star-flux ratio k (L when there is no R)
+   scales the broadband image to the continuum the Hα filter sees, and
+   `line = Hα − k·R` after each image's sky gradient is removed. R itself
+   contains the line, so the result is divided by `1 − k·t_R/t_Hα`.
+2. The line is converted to red-channel ADU by the exposure ratio `t_R / t_Hα`
+   (one camera, same gain; the log warns if the gains differ) and saved as
+   `imaging/ha_line.fits`.
+3. Stars are masked out of the line: where the Hα and R stacks' seeing
+   differs, subtracting a star leaves a ring or hole that would otherwise show
+   as a red or cyan halo. Only sources whose Hα / R ratio is that of the stars
+   are masked, so knots and filaments of real emission stay. The mask grows
+   with the star's brightness.
+4. The preview adds `strength × line` to red and luminance, stretched with
+   the plain channels' levels so the sky stays neutral, and the Hβ that
+   accompanies Hα to blue: 0.26 Hβ photons per Hα photon (case B Balmer
+   ratio, stack option `ha_balmer`; 0 boosts red only). That keeps HII regions
+   their natural pink-red instead of a flat pure red. Strength 1 (default)
+   adds the line once more to red, which already contains it; 0 is plain RGB.
+   The **Hα strength** slider in the colour viewer changes it live, and the
+   full-resolution PNG export uses the slider value.
+
+Any Hα bandwidth works (3, 7, 12 nm): the continuum ratio is measured from the
+stars, not taken from the filter's specification. A wider filter passes more
+continuum, which the subtraction removes, and the [N II] lines at 654.8 and
+658.4 nm, which stay in the line image.
+
+### Short exposures for star cores (HDR)
+
+Bright star cores, globular cluster centres and galaxy nuclei saturate in long
+exposures. Take a set of short exposures in the same filters beside the long
+ones:
+
+- **Darks:** select darks for every exposure length. One master dark is built
+  per exposure (`masters/master_dark.fits` for the longest,
+  `master_dark_<s>s.fits` for the others), and each light is calibrated with
+  the dark of its own exposure. A light whose exposure has no darks stops
+  calibration unless dark scaling is on. Lights in several camera modes (HCG
+  and LCG, say) get master darks per mode as well: see **Camera modes** under
+  "Preview stretching and optional calibration".
+- **Darks that saw light:** with bias frames and darks at two or more
+  exposures, calibration checks each dark group, comparing its signal above
+  bias with the cleanest group's.
+  - **Why it matters:** thermal dark current builds at one rate whatever the
+    exposure and is nearly uniform across the sensor. Light reaching the sensor
+    while darks are taken (a cap that is not light-tight, a lit room, a gap at
+    the filter wheel) builds at its own rate in a lumpy pattern. Subtracting
+    such a dark prints a negative copy of that pattern on every light, as
+    coloured sky blotches no background extraction removes.
+  - **The test:** a group whose rate is at least 4× (and 1 ADU/s more than)
+    the cleanest group's, at nearly the same sensor temperature, and whose
+    signal has a large-scale pattern (at least 5 ADU), saw light.
+  - **What happens:** its smooth light is taken out (64-px block medians
+    above bias, replaced by the clean group's thermal level), keeping its hot
+    pixels and pixel pattern. The original is kept as
+    `masters/<name>_light_leaked.fits` and the log says so.
+  - **Recalibration:** calibrated lights record the dark they used (`DARKSRC`).
+    Running Prepare exposures again recalibrates lights made with a dark that
+    has since been cleaned, and reuses the rest.
+  - **Example:** on the NGC 884 run the 10 s and 2 s darks gained about
+    10 ADU/s with a 90 ADU pattern, against 1 ADU/s in the clean 1 s darks.
+- **Frames taken with the previous settings:** some cameras and filter wheels
+  deliver the first frame after a change with the previous filter or
+  exposure. When the colour stacks are built, each frame's stars are compared
+  with the rest of its filter and exposure group.
+  - **Another filter:** the stars' brightness ratios scatter by each star's
+    colour.
+  - **A longer exposure:** the frame is more than 1.6× brighter than the
+    group.
+  - Such frames are left out of their stack with a warning and listed in
+    `left_out_frames`. A filter-wheel settle delay, or discarding the first
+    frame after each change, in the capture software prevents them.
+- **Review:** frame quality is compared only among frames of the same filter
+  and exposure, and the integration table lists each filter's exposure groups.
+- **Stacking:** exposures more than 1.5× apart are stacked separately
+  (`<filter>_<s>s_stack.fits`) and merged into `<filter>_stack.fits`, in the
+  longest exposure's units. The short stack is scaled by the flux ratio of
+  stars unsaturated in both (the exposure ratio when too few match) and its
+  sky matched. Pixels switch smoothly to it where the long stack approaches
+  its brightest level, or where a bright core falls more than 10–25% short of
+  the scaled short stack (flat-field division lowers the saturation level in
+  vignetted corners). Everywhere else the long stack is kept unchanged. The
+  log reports the scale, how it was measured and how many pixels were
+  replaced. Stack option `hdr: "off"` stacks all exposures together instead.
+- **Cores clipped even in the shortest exposure:** a star still saturated in
+  one channel's shortest frames keeps a wrong hue. For example, a red star
+  clipped in R while G and B were rescued turns green. The colour products
+  (`rgb_linear.fits`, preview, viewer) restore those cores from the star's own
+  unsaturated wings: the wing colour times the core brightness the unclipped
+  channels show, never lowering a value. The per-filter stacks keep the merged
+  values, `SATREPR` in the cube header counts the repaired cores, and the log
+  suggests shorter frames in that filter.
+
+Red stars that are green in their wings as well as their cores are not a
+saturation problem. Check the channel order first. If the filter wheel's slot
+names do not match the filters in it, the frames recorded as "Red" were taken
+through the green filter. M-type red supergiants (for example FZ Per, AD Per
+and RS Per in the Double Cluster) then turn green, and hot blue stars purple.
+Image processing's Gaia colour calibration detects this (see below). The
+**Channels** option beside Drizzle (stack option `channel_map`: `labelled`,
+`swap_rg`, `swap_gb` or `swap_rb`) rebuilds the stacks with the frames in the
+right channels. The frames' own headers are never changed. Each stack's
+`FILTER` card then names its channel, with `FILTREC` holding the name the frames
+were recorded under. Fix the slot names in the capture software for future
+nights. A genuine near-infrared leak in a G or B filter also greens these
+stars, but only slightly; **Green removal (SCNR)** covers it.
+
+If a swap leaves one colour without frames (L, B and frames recorded as "G"
+that were really red), the missing channel is synthesized from luminance as a
+progress preview: here G = L − R − B. The same goes for any one missing colour
+with L present. It is labelled `SYNTHETIC` (`COLORMOD` in the cube header) and
+written only to `rgb_linear_synthetic.fits`, never to `rgb_linear.fits`.
+
+### Calibration frame inspection
+
+**Calibration frame inspection** in Step 2 checks the master darks, flats,
+dark flats and biases. It also compares every raw calibration frame with the
+rest of its group. Press **Inspect calibration frames**: it runs as a job (the
+log shows progress) and writes `calibration_qc/report.json` with preview PNGs
+in the output folder. It only reads the masters and raw frames. It uses the
+run's own calibration frames from `calibration_manifest.json`; before the first
+run, it uses the selected ones. Each raw frame is read once. Its measurements
+are cached in `calibration_qc/cache/` by path, size and time, so a re-run takes
+seconds.
+
+- **Master darks and dark flats:** for each, a stretched preview and a map of
+  the large-scale signal above bias.
+  - **Light leaks:** an interior that varies by at least 5 ADU and 20× its
+    noise, the same test calibration uses.
+  - **Amp glow:** at an edge or corner.
+  - **Hot pixels:** counted as the bad-pixel mask counts them; warned above
+    0.1%.
+  - **Dark current:** in ADU/s above bias, with the noise the master adds to
+    each light (single-frame noise / √N).
+  - **Too few frames:** warned below 10. A master cleaned of leaked light says
+    so, and its `_light_leaked` original is labelled as such.
+- **Master bias:** level, pixel spread, row/column pattern and any
+  large-scale structure.
+- **Master flats:** whether the pedestal was removed (dark flats, matching
+  darks or bias; a warning if not), and vignetting (corner response). Also the
+  illumination peak (a warning when it sits more than 20% of the way to a
+  corner, or when there is a gradient without a peak: an uneven panel or sky),
+  and low/high-response pixels.
+  - **Dust map:** the flat divided by its smooth illumination (a robust
+    polynomial for the vignetting, times a running median about 576 px
+    across). Dust donuts show in blue, even shallow ones of 0.5%. Shadows
+    deeper than 1.5% are counted and circled.
+- **Raw frames:** frames are grouped as the masters are: darks by exposure,
+  flats by filter (and night), biases by gain and offset. A chart shows each
+  frame's level in time order, and a table highlights flagged frames.
+  - **Darks:** level off the group median (by 6× the scatter and at least
+    3 ADU), a lumpy pattern the others lack (light), a sensor temperature more
+    than 1 °C off, or another gain, offset, binning, read mode or size.
+  - **Whole dark groups:** a group whose every frame saw light shows no
+    outlier. Its median map is tested for structure, and its rate above bias
+    (from biases with the same gain and offset) is compared with the cleanest
+    group's, as calibration does. On the NGC 884 run this flags the 10 s and
+    2 s darks: about 10 ADU/s, 9–10× the 1 s darks.
+  - **Flats:** level under 10% (under 3%: far too faint) or over 80% of full
+    scale, saturated pixels, a level more than 15% off the group, and an exposure
+    different from the rest. Also a filter in the header that disagrees with the
+    folder, and a shape that differs from the group's by over 1.5% after
+    removing a gradient: a shadow, moved dust, a cloud or another filter. The
+    estimated master-flat noise (per-flat noise / √N) is warned above 1%.
+  - **First frame of a sequence:** when the flagged frame is the first one,
+    the finding notes that some capture programs (SGPro among them) record
+    the first frame after a filter or exposure change with the previous one.
+  - **A lone frame** in its own exposure or filter group is warned for the
+    same reason.
+
+Levels of raw frames are interquartile means rather than medians: data from a
+12-bit camera is stored in 16-ADU steps, and a median moves only in whole
+steps. Remove flagged frames from the calibration folders (or retake them) and
+calibrate again into a new output folder.
+
+### Drizzle
+
+For dithered DSO data, **Drizzle** (beside the stacking method in the review
+step; stack option `drizzle`: 0 off, 1, 2 or 3) builds each channel stack by
+drizzle integration (Fruchter & Hook 2002) instead of resampling and
+averaging. Every calibrated pixel is shrunk to the **Drop size**
+(`drizzle_pixfrac`, 0.1–1, default 0.7), mapped through its frame's
+registration onto a grid 1, 2 or 3 times finer than the reference, and shared
+among the output pixels it overlaps. Satellite trails and cosmic rays are
+rejected against the ordinary stack first, output pixels no drop reached are
+filled from it, and the WCS is scaled to the finer grid.
+
+Drizzle improves the *sampling* of undersampled data, where stars are only a
+pixel or two across: with enough dithered frames the finer grid recovers
+detail a single pixel grid cannot hold, and stars lose their blocky look. It
+does not make well-sampled stars smaller, since seeing and optics set their
+size on the sky, and 2× makes images four times larger, with less signal per
+pixel. Frames that were not dithered all land on the same sub-pixel positions
+and cannot fill the finer grid. 1× is a sharper resampling than the ordinary
+stack's interpolation. A smaller drop is sharper but needs more frames to
+avoid gaps.
+
+### Stretch functions
+
+The viewers' **Stretch** menu offers linear, power (gamma), square root,
+logarithmic, asinh (arcsinh), MTF (PixInsight-style screen stretch) and
+histogram equalization. **Auto stretch** sets each function's black point at
+the sky median − 2.8 σ and its parameter so the sky displays at 25%; the
+functions that compress highlights (log, asinh, MTF, histogram) place white at
+the 99.995th percentile so star cores are not clipped. The orange curve over
+the histogram shows the current stretch. Full-resolution export uses exactly
+the same function and parameters: **Save full-resolution PNG** (8 bits per
+channel), **Save 16-bit TIFF** (uncompressed, 16 bits per channel, for
+finishing in other editors without banding in smooth gradients) or **Save SVG
+(sharp watermark)** (see below).
+
+### Watermark and SVG export
+
+Tick **Watermark** under the colour controls to sign your exports. The default
+mark is an original line drawing of a coyote howling at a four-point star,
+sitting on a faint desert horizon, beside a name in letter-spaced capitals with a
+hairline rule and a smaller second line. Settings:
+
+- **Name** and **Second line** (optional): your own text, up to 40 characters each.
+- **Copyright ©** (beside the Watermark box): the copyright holder. Every saved
+  file records it in its own details as author and "© <year> <holder>", dated the
+  year you save. That is the PNG Author/Copyright text, the TIFF Artist/Copyright
+  tags (plain ASCII, so © is spelled out) and the SVG Dublin Core metadata. It is
+  recorded even with the watermark off. **Copyright line** also prints it small
+  under the watermark.
+- **Emblem**: the coyote, a single star, or none.
+- **Typeface**: Perpetua Titling Light, Castellar, Copperplate Gothic Light or
+  Garamond (installed with Windows/Office), or Classic serif (STIX, shipped with
+  matplotlib). A missing typeface falls back to STIX, and the save message says so.
+  On Linux, copy the Windows font files (`PERTILI.TTF`, `CASTELAR.TTF`,
+  `COPRGTL.TTF`, `GARA.TTF`) into `~/.local/share/fonts` to use them.
+- **Corner**, **Size** (the name's letter height as a percentage of the image's
+  short side, so the mark looks the same at any resolution) and **Opacity**.
+
+The viewer shows the mark where it will go, and the settings are remembered in
+this browser. A soft dark halo keeps it readable over bright nebulosity as well
+as dark sky. Only the exported PNG, TIFF or SVG carries it; the FITS data never do.
+
+The coyote, star and lettering are vector artwork: the letters are the
+typeface's own glyph outlines. PNG and TIFF exports draw that artwork at the
+image's resolution, so it is sharp at 100% zoom. **Save SVG** embeds the
+full-resolution photo losslessly and keeps the watermark as vector paths, so
+the mark stays sharp at any zoom in a web browser, Inkscape or Illustrator. No
+file format can add detail beyond the photo's own pixels: zoomed past 100%,
+every viewer either smooths them or shows them as blocks. PNG, TIFF and the
+SVG's embedded photo are lossless, so they never add the smearing or block
+artefacts of JPEG. The SVG is about a third larger than the PNG, because the
+photo inside it is stored as text.
+
+**Neutral sky** (on by default for colour images) lines up the red, green and
+blue sky levels before the stretch. Light pollution lifts each channel's sky by
+a different amount, often most in red. With one black point for all channels
+that offset becomes a magenta or orange cast, and the colour gains cannot remove
+it, since they multiply after the stretch. Neutral sky removes a constant
+offset only; gradients across the frame, and accurate star colours, come from
+**Image processing** (background extraction and colour calibration). For an
+unprocessed colour build, run Image processing before judging its colour.
+
+### Image processing
+
+**Image processing** (below the colour preview) turns the stacks into a
+finished linear image in `imaging/processed/processed.fits`, with the settings
+in `processing.json`. The stacks themselves are not changed. Steps, in order:
+
+1. **Crop** to the area every filter covers. When the build wrote
+   `imaging/coverage.fits` (the percentage of frames covering each pixel),
+   the crop also leaves out edges covered by fewer than 97% of the frames.
+   Drift, dithering and meridian flips leave such edges, and their different
+   mix of flat-field leftovers shows as straight-edged steps in the sky. The
+   build also matches every frame's sky to the reference with a quadratic
+   surface rather than a plane (stack option `background`), for the same
+   reason.
+2. **Background extraction:** a polynomial surface (plane, order 2 or 3)
+   fitted to sky blocks, with stars and nebulae rejected, is subtracted from
+   each channel. This removes light-pollution gradients and leaves the sky
+   neutral at zero.
+   - **Patchy sky (mesh)** follows sky patches a few hundred pixels across,
+     which a polynomial cannot bend to.
+   - **How:** medians of the sky between stars (one mask for every channel)
+     on a grid of about 10 blocks across the short side. Blocks that are
+     mostly stars or brighter than their neighbourhood are filled from their
+     neighbours, so cluster cores keep their glow. The grid is then smoothed
+     and interpolated.
+   - **When:** it also removes real diffuse light of that size, so use it for
+     star fields and clusters, not nebulae or large galaxies. Coloured
+     blotches that it cannot remove usually come from calibration (see
+     *Darks that saw light*).
+3. **Colour calibration:** *Gaia* measures the field's Gaia DR3 stars
+   (G < 16) in R, G and B. A star counts only if it is isolated (no
+   catalogued neighbour less than 2.5 mag fainter inside its sky annulus) and
+   unsaturated in every channel.
+   - **White point:** for each star, ln(R/G) and ln(B/G) less a reference
+     colour for its BP−RP is fitted as a line in BP−RP, using stars within
+     0.7 of solar colour. R and B are scaled so a solar-type star (BP−RP 0.82)
+     is white. The reference is a blackbody of the same BP−RP seen through
+     ideal 600–700, 500–600 and 400–500 nm filters.
+   - **Channel check:** redder stars must have more R relative to G and less B.
+     Swapped filters reverse a trend, which no scale can undo. When another
+     channel order fits the stars' Gaia colours at least twice as well (with
+     at least 30 stars spanning 0.5 in BP−RP), processing uses that order and
+     warns. Rebuild with the matching **Channels** swap to fix the stacks (and
+     the Hα blend). Option `channel_check: false` only warns.
+   - **Plot:** `processed/star_colours.png` shows every star's calibrated
+     colour against its BP−RP, beside the reference. The log gives the
+     scatter.
+   - **Requirements:** a plate solution, and the network once per field. The
+     catalogue rows are kept in `processed/gaia_colour_stars.npz` and reused
+     while the field stays inside the cached cone. Without them it falls back
+     to *average star* (the median star made white).
+4. **Hα** added as in the colour build, at the build strength unless set.
+5. **Deconvolution** (off by default): Richardson-Lucy with a PSF measured
+   from the image's own isolated stars (the median of their sub-pixel-centred
+   cutouts), on L when it will be combined, otherwise on every channel.
+   **Deconvolution iterations** (default 15) sets how far it goes and the
+   slider how much of the result is used. A support mask applies it only where
+   there is signal (fading in from 3 to 10 sky σ), so the sky is not sharpened
+   into grain. Deringing keeps the brightest star cores out of it and stops any
+   pixel from ending up more than 2 σ below the data's local lower envelope, so
+   RL cannot dig dark rings beside stars on a bright nebula. Use it on
+   well-sampled data with good signal; it cannot recover detail the noise has
+   buried.
+6. **LRGB:** detail and signal-to-noise from L (matched to the RGB brightness),
+   colour from lightly smoothed RGB, faded to neutral in the noise-dominated sky.
+7. **SCNR:** average-neutral green removal.
+8. **Star separation** (with **Starless processing**, **Star halo reduction**
+   or **Star colour**): the stars are separated into a star layer; see below.
+9. **Colour noise reduction** (colour images; 0–1, default 0.5) splits the
+   image into brightness (the channel mean, which carries the detail and is
+   not touched) and colour.
+   - **Sky:** colour is averaged over 1 + 5 × amount pixels from sky pixels
+     only, and turned neutral where the light is within a few pixel-noise σ.
+     The sky there is noise, or the faint unresolved stars of a Milky Way
+     field, whose colour the stretch would otherwise show as olive and blue
+     blotches. From 0.5 up such sky is fully neutral.
+   - **Stars:** they keep their colour. A star's colour is averaged over its
+     own pixels, flux-weighted for stars clearly above the noise, so faint
+     stars lose their colour speckle and bright cores do not spread into
+     their wings. Diffuse glow and nebulae well above the noise keep theirs.
+   - **Option:** `colour_noise`.
+
+   **Noise reduction and sharpening** in a four-scale à trous wavelet
+   decomposition: each scale is soft-thresholded at a multiple of its own noise
+   (measured on the image), and sharpening boosts the two finest scales. With
+   a star layer both work on the starless image; otherwise stars are kept out
+   by a star mask, so they do not ring.
+10. **Star size reduction:** with a star layer, the layer is eroded (each
+    star keeps its peak, so stars get smaller without dimming); otherwise the
+    compact (morphological top-hat) part of each star is scaled down. Either
+    way nebulae and galaxies stand out and extended structure is kept.
+
+The result opens in the colour viewer ("Show: Processed image"), where it is
+stretched, colour-balanced and exported like any stack.
+
+#### Starless image and star tools
+
+**Starless processing** splits the image into a starless image and a star
+layer, with `processed = starless + stars` exactly. It is classical image
+processing, not a neural network (no StarNet-style model is used). Stars are
+detected, the field's PSF is measured from them, and each star, brightest
+first, is fitted together with a smooth background surface under it, the way
+PSF photometry fits crowded stars: stars not yet removed are predicted from
+the PSF and taken out of each fit.
+
+- A faint star's fitted PSF is subtracted, which keeps the sky noise and any
+  nebula under it, so filaments are not cut where stars sit on them.
+- A bright star's own measured light is subtracted, which also covers halos
+  and the broad cores of HDR-merged stars. Only where it is far above the
+  noise (bright cores) are pixels replaced by the fitted background plus real
+  sky-noise texture copied from nearby.
+
+The limits are those of classical methods:
+
+- diffraction spikes and strongly trailed or asymmetric stars leave traces;
+- a bright star's core on fine or sharply curved nebular structure is filled
+  smoothly (a star sitting exactly on a nebula's peak looks like a halo, and
+  part of the peak goes with it);
+- faint stars on narrow filaments stay in the starless image, because they
+  cannot be told apart from the filament;
+- the bright rings that strong deconvolution leaves around stars on a bright
+  nebula stay in it.
+
+The layers are written beside the result in `imaging/processed/`:
+`processed_starless.fits`, `processed_stars.fits` and `star_mask.fits` (the
+fraction of each pixel attributed to stars, 0 to 1).
+
+The star tools work on the star layer alone:
+
+- **Star size reduction** shrinks the stars, as in step 10.
+- **Star halo reduction** weakens star wings and halos: star light below a
+  quarter of its star's peak is reduced, the more the fainter it is.
+- **Star colour** raises the saturation of the stars only.
+
+The layer's slightly negative pixels (sky noise left where a core was
+replaced) are kept as they are, so these tools never darken the sky around a
+star.
+
+#### Viewing the stars separately
+
+When the processed image has a star layer, the colour viewer shows a **Stars**
+menu:
+
+- **Together:** the processed image as it is.
+- **Separate stretch (screen blend):** the starless image takes the main
+  stretch, and the stars get their own gentle asinh stretch (**Star stretch**,
+  0–4) and **Star brightness** (0–2) and are screen-blended on top. The
+  nebula can then be stretched hard without bloating the stars.
+- **Starless only:** the starless image alone.
+- **Stars only:** the stretched star layer alone.
+
+PNG and 16-bit TIFF exports use the chosen mode and settings.
+
+Without an R stack, Hα is blended into the synthetic red (L − G − B), with L as
+its continuum. With a real R and a synthetic G or B, R is the continuum. With
+neither R nor L, Hα becomes the red channel, scaled so stars match their G flux
+(false colour, labelled as such). `rgb_linear.fits` always stays pure R, G, B;
+Hα is never mixed into a science product.
+
 Products are written to your selected output directory:
 
 - `master_dark.fits` and `master_flat.fits`
@@ -84,7 +510,8 @@ Products are written to your selected output directory:
 - `diagnostics/*_diagnostic.png`
 - `finder_chart.png` (when the stack has a WCS)
 - `targets/*/` per-target products when multiple science targets are selected
-- `imaging/*_stack.fits` and `imaging/lrgb_preview.png` in DSO mode
+- `imaging/*_stack.fits` (including `ha_stack.fits`), `imaging/lrgb_preview.png`
+  and, with Hα, `imaging/ha_line.fits` in DSO mode
 
 Each frame report shows the field with the measured stars (true aspect, north
 from the WCS), the target region with aperture, annulus and the neighbours that
@@ -128,6 +555,17 @@ each night's clearest frames, and the difference between nights with the
 target's change relative to field stars. Only coordinates are sent to VizieR;
 offline the chart is drawn without catalogues.
 
+Catalogue access: Gaia DR3 cone searches (finder chart, Gaia colour
+calibration, the epoch survey's photometric calibration and vetting) go to
+the ESA Gaia archive, with VizieR's column names, and are retried once when
+the archive is briefly busy. When ESA fails, the same query goes to the
+`gaiadr3.gaia_source` copy at the AIP Potsdam archive (gaia.aip.de), as an
+asynchronous TAP job (submitted, polled, then read; up to 4 minutes), because
+its synchronous mode stops field-wide cones after a few seconds. The CDS VizieR service has answered 404 since early
+November 2026. VSX falls back to the CfA VizieR mirror, which serves VSX rows.
+Catalogues the mirror holds no rows for (Gaia, Pan-STARRS) are never sent there,
+so an empty mirror answer can never be read as "no source here".
+
 The RMS scout is a conservative candidate finder rather than an automatic
 scientific classification. It first detects real stellar sources in the aligned
 stack, measures their light curves, normalizes them against the field ensemble,
@@ -152,9 +590,47 @@ Checkpoint recovery reports quality-scan progress while two bounded workers
 measure missing frame metrics. The median stack also chooses a conservative
 in-memory row-block size from currently available RAM, capped at 512 MB.
 
+## Raw frames in tarballs
+
+To save disk space, pack each folder of raw frames into one compressed tarball:
+
+```
+python scripts/tar_lights.py "D:\ASTRO\Astrophotography\MGAB-V233\Lights"
+python scripts/tar_lights.py Lights_night1 Lights_night2
+python scripts/tar_lights.py --verify Lights.tar.zst
+```
+
+The tarball (`Lights.tar.zst` next to the folder, or `--out`) holds every FITS
+file under the folder, with its path below the folder's name, plus a manifest
+of each file's SHA-256. The script reads the finished tarball back and checks
+every file before giving it its final name. It never changes or deletes the
+originals; delete them yourself once you have checked the tarball.
+
+Compression: `zst` (default when available) packed 16-bit camera frames 1.74x
+at about 100 MB/s; `gz` 1.60x at 8 MB/s; `xz` 1.90x but at 2 MB/s (about 45
+minutes for a 5 GB night). Zstandard needs Python 3.14+, the `zstandard`
+package (`python -m pip install zstandard`) or the `zstd` command-line tool;
+without one, `auto` uses gzip.
+
+The workstation reads tarballs (`.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2`,
+`.tar`) wherever **Read input files** finds them. Each frame is listed as
+`<tarball>::<member>` with its header read from the tarball; folder names
+inside the tarball classify frames as on disk. **Prepare exposures** extracts
+the frames it needs to `<output>/raw_extracted/`, calibrates them and deletes
+that folder at the end, also when the run fails. The tarball is never
+rewritten, so nothing needs re-tarring. The manifest records each light's
+tarball address as its source, and **Measure light curves** extracts the raw
+lights again for its raw-pixel saturation check, then deletes them. Extraction
+temporarily needs the raw frames' full size on the output drive. Calibrated and
+aligned frames (32-bit) stay in the output folder as before.
+
 ## WCS Solving
 
-Existing celestial WCS headers are preserved automatically. For FITS files
+Existing celestial WCS headers are preserved automatically. A header counts as
+solved only when it gives a pixel scale (a CD matrix or CDELT) below 0.5° per
+pixel. Some capture programs write the mount's pointing as CTYPE/CRVAL/CRPIX
+with no scale, which astropy would read as 1° per pixel; such frames are plate
+solved like frames without WCS. For FITS files
 without WCS, the workflow invokes ASTAP or a local
 [astrometry.net](https://astrometry.net/) `solve-field`. ASTAP is found on
 `PATH` (`astap`, `astap_cli` or `astap.exe`) or in its default install: the
@@ -419,10 +895,11 @@ their flats, along with recorded camera settings (including gain, offset,
 binning, readout mode and temperature). Multiple flat exposures are matched to
 separate dark-flat groups. An explicitly supplied set with no match stops
 calibration instead of silently using a different correction.
-Known exposure/gain/offset/binning mismatches are rejected between lights and
-light darks. The light master dark is reused for flats only when flat exposure
-and recorded camera settings match all its inputs. Otherwise a **master bias**
-with the flat's gain, offset and binning removes the pedestal (FLATDSRC=BIAS);
+Known exposure and camera-mode (gain, offset, binning, image size, readout
+mode) mismatches are rejected between lights and light darks. The light master
+dark is reused for flats only when flat exposure and recorded camera settings
+match all its inputs. Otherwise a **master bias** with the flat's gain, offset,
+binning and readout mode removes the pedestal (FLATDSRC=BIAS);
 with none of these, flat normalization continues without dark/bias subtraction,
 with an explicit warning. Each flat is normalized before combining, supporting
 varying flat brightness/exposure within a filter. Master-flat headers record
@@ -430,6 +907,78 @@ FLATDCOR (MATCHED/PARTIAL/NONE), FLATDSRC, FLATBIAS, DFCOUNT, FLATNORM and FLATV
 Darks are not scaled unless **dark scaling** is enabled (off by default; needs
 biases): each light then uses bias + (dark - bias) x exposure ratio x
 2^(temperature difference / 6 C), recorded as DARKSCAL.
+
+**Camera modes (HCG / LCG / HDR) in one run.** Lights may be shot in several
+camera modes, e.g. HCG and LCG on an IMX585 camera such as the ATR585M. A
+frame's camera mode is its gain, offset, binning and image size, plus the
+camera (INSTRUME), readout mode (READOUTM, READMODE) and conversion-gain mode
+(HCG, HDR) where a card records them. Gain is compared as a number, so
+`GAIN='100'` and `GAIN=100` are one gain.
+
+- **Matching:** darks are grouped by camera mode and exposure, biases by camera
+  mode. Each light uses a master dark of its own mode: its own exposure or,
+  with dark scaling, the nearest exposure in its mode, scaled with that mode's
+  bias. Modes are never mixed, even when HCG and LCG darks share a gain and
+  exposure.
+- **Missing darks:** a light whose mode has no darks, or none at its exposure,
+  stops calibration. The message names the mode and the exposure.
+- **Flats:** dark flats, a light dark reused for flats, and the flats' bias
+  are matched within the flat's mode, including READOUTM and the mode folder.
+- **Mode folders:** SGP with the ASCOM ToupTek driver writes
+  READOUTM='Default' whichever conversion gain is set in the driver's own
+  dialog, and the mode cannot go in SGP's file names. So put each mode's frames
+  in a folder named `HCG`, `LCG` or `HDR` (any case, the whole folder name), at
+  any depth:
+
+  ```
+  Lights/HCG/R/2s/...      Lights/LCG/R/10s/...     (or Lights/R/HCG/...)
+  Darks/HCG/...            Darks/LCG/...
+  Bias/HCG/...             Bias/LCG/...
+  Flats/HCG/R/...          (a mode folder only when flats differ by mode)
+  ```
+
+  - **Where the label comes from:** the nearest mode folder on the path, else
+    a header card naming the mode. That card is a READOUTM/READMODE value
+    naming HCG, LCG, HDR or high/low conversion gain, an HCG card (false
+    means LCG), or a true HDR card. 'Default' names nothing.
+  - **Disagreement:** a folder that disagrees with such a card stops
+    calibration.
+  - **No label:** frames with neither keep matching on their other settings,
+    as before.
+  - **Other folder inference is unaffected:** frame type (Lights/, Darks/,
+    Bias/, Flats/, DarkFlats/) and filter (R/, Ha/, or the FILTER card) still
+    come from their own folders and cards. The `2s/`-style folders are not
+    read; exposures come from the headers.
+  - **Records:** calibrated lights and masters record the label as NEONMODE
+    and its source (folder or header) as NEONMSRC. The log lists, for the
+    lights and for each master dark and bias, where the labels came from.
+  - **Frames outside a mode folder:** when a run has several modes, such a
+    light or dark could belong to either mode and is refused. A flat outside a
+    mode folder, beside biases of two modes, is normalized without bias
+    subtraction, with a warning; put it in `Flats/<mode>/` to have that mode's
+    bias subtracted. Flats are matched to lights by filter and night, not by
+    mode.
+- **Files:** with one camera mode nothing changes (`master_dark.fits`,
+  `master_dark_<s>s.fits`, `master_bias.fits`). With several:
+  - `master_dark.fits` is the longest exposure of the mode most lights use.
+  - Every other master is named with a tag for what tells the modes apart, e.g.
+    `master_dark_lcg_60s.fits` or `master_bias_lcg.fits`.
+  - `master_bias.fits` belongs to `master_dark.fits`'s mode.
+  - Darks of a mode no light uses are listed in the log and not built.
+- **Records:** each calibrated light records its master dark (DARKMAST) and,
+  with dark scaling, its bias (BIASMAST). With several modes it also records
+  its mode tag (CAMMODE).
+  - The manifest lists `camera_mode`, `master_dark_used` and
+    `master_bias_used` for each frame, and `camera_modes` for the run (each
+    mode's settings, light count, master darks and bias).
+  - With several modes the log summarizes each mode's lights and masters.
+- **Not per mode:** the bad-pixel mask comes from `master_dark.fits`. Stacks
+  combine every mode of a filter and exposure, normalized to the reference
+  frame. A minority of frames from a mode with a much higher ADU scale (more
+  than 1.6×) can then be left out as "a longer exposure than recorded".
+- **Single-master paths:** the single-pass photometry pipeline (`run_pipeline`)
+  and the survey build one master dark from all darks, so there darks of
+  several modes stop with "Incompatible dark calibration".
 
 Masters (darks, flats, dark flats, bias) are a **winsorized sigma-clipped mean**
 (5 sigma), streamed in row blocks so memory stays near 256 MB whatever the
@@ -447,7 +996,8 @@ good neighbours (NEONCOSM records the count); photometry presets leave pixels
 unchanged and can flag apertures with `calibration.bad_pixels_in_aperture`.
 
 **Mismatch corrections (off by default).** Darks must match the lights'
-exposure, gain, offset and binning, or calibration stops. Under **Mismatch
+exposure and camera mode (gain, offset, binning, image size, readout mode), or
+calibration stops. Under **Mismatch
 corrections** you can instead opt in to:
 
 - **Shift darks to the light offset**: darks taken at another offset are
@@ -573,8 +1123,9 @@ pixel selections provide Aladin, VSX, APASS and VSP links for manual catalog
 verification. A non-detection in VSX or a quiet RMS image does not prove stability.
 
 DSO controls support mono/RGB stretches, RGB gains, saturation, luminance mix,
-and full-resolution artistic PNG export. `rgb_linear.fits` preserves the linear
-channel cube; `lrgb_stack.fits` is an artistic display product. Scientific FITS
+Hα strength, and full-resolution artistic PNG export. `rgb_linear.fits` preserves
+the linear channel cube; `lrgb_stack.fits` is an artistic display product
+(header `HABLEND` records the Hα strength it was built with). Scientific FITS
 are not changed by display controls.
 
 RMS scouting is an excess-scatter diagnostic, not difference-image photometry

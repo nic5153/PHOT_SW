@@ -21,13 +21,67 @@ function fillRow(row, values) {
   for (const value of values) { const td = document.createElement('td'); td.textContent = String(value); row.append(td); }
   return row;
 }
+/* DSO image processing: processed image vs the plain stacked colour build. */
+const PROCESS_FIELDS = { crop: "proc-crop", background: "proc-background", color: "proc-color", ha_strength: "proc-ha",
+  deconvolution: "proc-deconv", deconv_iterations: "proc-deconv-iter",
+  lrgb_weight: "proc-lrgb", noise_reduction: "proc-noise", colour_noise: "proc-colour-noise", sharpen: "proc-sharpen", star_reduction: "proc-stars", scnr: "proc-scnr",
+  starless: "proc-starless", halo_reduction: "proc-halo", star_saturation: "proc-star-colour" };
+function showImagingPreview(imaging) {
+  const processed = imaging.processed?.preview;
+  $("imaging-view-field").hidden = !processed;
+  const path = processed && $("imaging-view").value === "processed" ? processed : (imaging.lrgb_preview || imaging.preview_image);
+  if (path) {
+    setPreviewImage("imaging-preview", path);
+    $("imaging-preview-panel").classList.add("visible");
+  }
+}
+function processOptions() {
+  const options = {};
+  for (const [key, id] of Object.entries(PROCESS_FIELDS)) {
+    const value = $(id).value;
+    if (key === "crop" || key === "starless") options[key] = value === "1";
+    else if (key === "background" || key === "color") options[key] = value;
+    else if (key === "ha_strength") options.ha_strength = value === "" ? null : Number(value);
+    else options[key] = Number(value);
+  }
+  return options;
+}
+function applyProcessOptions(options) {
+  if (!options) return;
+  for (const [key, id] of Object.entries(PROCESS_FIELDS)) {
+    if (!(key in options)) continue;
+    const value = options[key];
+    $(id).value = key === "crop" || key === "starless" ? (value ? "1" : "0") : value ?? "";
+  }
+  document.querySelectorAll(".process-grid output[data-for]").forEach(out => { out.textContent = Number($(out.dataset.for).value).toFixed(2); });
+}
+async function runDsoProcessing() {
+  const outputDir = $("output-path").value.trim();
+  const imaging = state.calibrationResult?.color_products || state.calibrationResult?.imaging_products;
+  if (!outputDir || !imaging) { $("proc-status").textContent = "Build the colour image first (Apply review & build color)."; return; }
+  $("proc-run").disabled = true;
+  $("proc-status").textContent = "Processing… (gradient, colour, noise and star steps on the full-resolution stacks)";
+  try {
+    const result = await request("/api/dso-process", { method: "POST", body: JSON.stringify({ output_dir: outputDir, options: processOptions() }) });
+    imaging.processed = result;
+    $("imaging-view").value = "processed";
+    showImagingPreview(imaging);
+    $("proc-status").textContent = (result.log || []).map(line => line.replace(/^DSO processing: /, "")).join(" · ");
+  } catch (error) {
+    $("proc-status").textContent = error.message;
+  } finally {
+    $("proc-run").disabled = false;
+  }
+}
 function renderIntegration(summary) {
   if (!summary) return;
   const t = summary.total;
   $("integration-total").textContent = `${t.lights} lights · ${duration(t.seconds)}${t.missing_exposures ? ` known total (${t.missing_exposures} missing exposures)` : ''}` + (summary.reviewed ? ` · accepted: ${t.accepted_lights} lights, ${duration(t.accepted_seconds)}` : '');
   const body = $("integration-body"); body.replaceChildren();
   for (const group of summary.filters) {
-    body.append(fillRow(document.createElement('tr'), [group.filter_name, group.lights, duration(group.seconds)+(group.missing_exposures ? ` + ${group.missing_exposures} unknown` : ''), summary.reviewed ? `${group.accepted_lights} lights · ${duration(group.accepted_seconds)}`+(group.accepted_missing_exposures ? ` + ${group.accepted_missing_exposures} unknown` : '') : 'Awaiting review']));
+    // Several exposure lengths in one filter (e.g. short frames for star cores) are HDR-merged when stacked.
+    const lengths = (group.exposures || []).length > 1 ? ` (${group.exposures.map(e => `${e.lights} × ${e.exposure} s`).join(" + ")}, HDR)` : "";
+    body.append(fillRow(document.createElement('tr'), [group.filter_name + lengths, group.lights, duration(group.seconds)+(group.missing_exposures ? ` + ${group.missing_exposures} unknown` : ''), summary.reviewed ? `${group.accepted_lights} lights · ${duration(group.accepted_seconds)}`+(group.accepted_missing_exposures ? ` + ${group.accepted_missing_exposures} unknown` : '') : 'Awaiting review']));
   }
   if (!summary.filters.length) body.innerHTML = '<tr><td colspan="4" class="empty">No light frames loaded.</td></tr>';
 }
@@ -164,6 +218,8 @@ function updateWorkflowMode(applyDefaults = false) {
   if (!state.calibrationResult) $("product-imaging").textContent = settings.product;
   $("photometry-button").textContent = settings.photometryButton;
   $("reference-method-label").textContent = isDso ? "Stack method" : "Reference image method";
+  document.querySelectorAll(".dso-stack-option").forEach(label => { label.hidden = !isDso; });
+  if (isDso && applyDefaults && $("stack-method").value === "median") $("stack-method").value = "winsorized";
   $("reference-product-label").textContent = isDso ? "Image stack" : "Reference field · selection only";
   $("reference-stage-label").textContent = isDso ? "Image" : "Reference";
   $("imaging-product-label").textContent = isDso ? "Color / filter stacks" : "Science workflow";
@@ -505,6 +561,9 @@ function mismatchOptions() {
     dark_optimization: Boolean($("dark-optimization")?.checked),
     dark_scaling: Boolean($("dark-scaling")?.checked),
     cosmetic_correction: cosmetic === "auto" ? null : cosmetic === "on",
+    flat_filter_map: $("flat-filter-map")?.value || "labelled",
+    flat_map_from: $("flat-map-from")?.value || null,
+    flat_map_until: $("flat-map-until")?.value || null,
   };
 }
 
@@ -1079,6 +1138,11 @@ async function pollJob() {
         window.dispatchEvent(new CustomEvent('neon-job-finished', {detail:result}));
         return;
       }
+      if (result.kind === 'calibration_inspection') {
+        $("job-title").textContent = "Calibration frames inspected";
+        window.dispatchEvent(new CustomEvent('neon-calibration-inspection', {detail: result}));
+        return;
+      }
       if (result.aavso_validation) {
         $("job-title").textContent = result.status === "blocked" ? "AAVSO validation needs review" : "AAVSO report ready for review";
         $("aavso-status").textContent = result.status === "blocked" ? result.issues.join("; ") : `${result.accepted} observations prepared; ${result.rejected_count} rejected. Review the validation file before submitting.`;
@@ -1111,6 +1175,7 @@ async function pollJob() {
       $("job-title").textContent = job.status === "stopped" ? "Stopped at a resumable checkpoint" : "Pipeline halted";
       $("aavso-export").disabled = false;
       if (state.jobMode === "aavso") $("aavso-status").textContent = job.error;
+      if (state.jobMode === "inspection") window.dispatchEvent(new CustomEvent('neon-calibration-inspection', {detail: {error: job.error || job.status}}));
       if (job.error) alert(job.error);
       await scanOutputDirectory();
     } else if (job.status === "idle" && state.poller) {
@@ -1165,19 +1230,29 @@ function renderCalibrationResult(result) {
   if (result.color_products || result.imaging_products) {
     const imaging = result.color_products || result.imaging_products;
     const previewOnlyColor = imaging.color_note && imaging.color_mode !== "true";
-    $("product-imaging").textContent = (previewOnlyColor ? `${imaging.color_note} · ` : "")
-      + (imaging.lrgb_stack || Object.values(imaging.channel_stacks || {}).join(" · "));
-    $("imaging-color-note").hidden = !previewOnlyColor;
-    $("imaging-color-note").textContent = previewOnlyColor
-      ? `${imaging.color_note}. Capture R frames for true color.` : "";
-    const imagingPreview = imaging.lrgb_preview || imaging.preview_image;
-    if (imagingPreview) {
-      setPreviewImage("imaging-preview", imagingPreview);
-      $("imaging-preview-panel").classList.add("visible");
-    }
+    const ha = imaging.ha_blend;
+    const haNote = ha
+      ? `Hα ${ha.continuum_ratio != null ? `continuum-subtracted with ${ha.continuum} (${ha.matched_stars} stars)` : "not continuum-subtracted"}`
+        + (ha.masked_stars ? `, ${ha.masked_stars} stars masked` : "")
+        + ` and added to red${ha.blue_scale ? `, with its Hβ share (${ha.balmer}) to blue,` : ""}${ha.luminance_scale != null ? " and to luminance" : ""} at strength ${Number(ha.strength).toFixed(2)}.`
+        + " Adjust it live with the Hα strength slider below; 0 shows plain RGB."
+      : "";
+    const hdrNote = Object.entries(imaging.hdr || {}).map(([filter, item]) =>
+      `${filter} HDR: ${item.groups.map(g => `${g.frames} × ${g.exposure} s`).join(" + ")}, `
+      + item.steps.map(s => `${s.short_exposure} s scaled ×${Number(s.scale).toFixed(2)} (${s.scale_method === "stars" ? `${s.matched_stars} stars` : s.scale_method}), ${s.replaced_pixels} core pixels replaced`).join("; ")
+      + ".").join(" ");
+    $("product-imaging").textContent = (previewOnlyColor ? `${imaging.color_note} · ` : "") + (ha ? "Hα blended · " : "")
+      + (imaging.hdr ? "HDR · " : "") + (imaging.lrgb_stack || Object.values(imaging.channel_stacks || {}).join(" · "));
+    $("imaging-color-note").hidden = !previewOnlyColor && !haNote && !hdrNote;
+    $("imaging-color-note").textContent = [previewOnlyColor ? `${imaging.color_note}. Capture R frames for true color.` : "", haNote, hdrNote]
+      .filter(Boolean).join(" ");
+    showImagingPreview(imaging);
+    $("dso-process-panel").classList.add("visible");
+    if (imaging.processed) applyProcessOptions(imaging.processed.options);
   } else {
     $("product-imaging").textContent = isDso ? "Awaiting reviewed filter stacks" : SCIENCE_PRESETS[preset].product;
     $("imaging-preview-panel").classList.remove("visible");
+    $("dso-process-panel").classList.remove("visible");
   }
   if (result.archive_summary) renderArchiveResult(result.archive_summary);
   else $("product-archive").textContent = result.archive_dir || "Not configured";
@@ -1242,9 +1317,12 @@ async function finalizeFrameReview() {
     const outputDir = $("output-path").value.trim();
     if (!outputDir) throw new Error("Set the output directory containing the calibrated products.");
     const stackMethod = $("stack-method").value || "median";
+    const stackOptions = currentPreset() === "dso"
+      ? { drizzle: Number($("stack-drizzle").value), drizzle_pixfrac: Number($("stack-pixfrac").value),
+          channel_map: $("stack-channel-map").value } : undefined;
     await request("/api/review/finalize", {
       method: "POST",
-      body: JSON.stringify({ output_dir: outputDir, stack_method: stackMethod }),
+      body: JSON.stringify({ output_dir: outputDir, stack_method: stackMethod, stack_options: stackOptions }),
     });
     state.jobMode = "calibration";
     state.reviewLocked = true;
@@ -1755,6 +1833,15 @@ $("stop-button").addEventListener("click", stopActiveJob);
 $("archive-button").addEventListener("click", syncArchive);
 $("calibrate-button").addEventListener("click", runCalibration);
 $("finalize-review").addEventListener("click", finalizeFrameReview);
+$("proc-run").addEventListener("click", runDsoProcessing);
+$("imaging-view").addEventListener("change", () => {
+  const imaging = state.calibrationResult?.color_products || state.calibrationResult?.imaging_products;
+  if (imaging) showImagingPreview(imaging);
+});
+document.querySelectorAll(".process-grid input[type=range]").forEach(input => input.addEventListener("input", () => {
+  const out = document.querySelector(`.process-grid output[data-for="${input.id}"]`);
+  if (out) out.textContent = Number(input.value).toFixed(2);
+}));
 $("photometry-button").addEventListener("click", runPhotometry);
 $("periodogram-button").addEventListener("click", runPeriodogram);
 $("periodogram-method").addEventListener("change", updatePeriodOptions);
@@ -1882,9 +1969,15 @@ function updateCorrectionStatus() {
   const darkFlats = flats && $("use-dark-flats").checked ? classify("dark_flat").length : 0;
   const biases = $("use-biases").checked ? classify("bias").length : 0;
   const part = (name, count) => `${name} <b>${count ? `on (${count})` : "skipped"}</b>`;
-  $("correction-status").innerHTML = `Next calibration: ${[part("dark", darks), part("flat", flats), part("dark flat", darkFlats), part("bias", biases)].join(" · ")}`;
+  const flatMap = $("flat-filter-map")?.value || "labelled";
+  const swap = flats && flatMap !== "labelled"
+    ? ` · flat filters <b>${$("flat-filter-map").selectedOptions[0].textContent.replace(/^Swap /, "swapped ")}`
+      + `${$("flat-map-from").value || $("flat-map-until").value ? ` (nights ${$("flat-map-from").value || "…"} to ${$("flat-map-until").value || "…"})` : ""}</b>`
+    : "";
+  $("correction-status").innerHTML = `Next calibration: ${[part("dark", darks), part("flat", flats), part("dark flat", darkFlats), part("bias", biases)].join(" · ")}${swap}`;
 }
 ["use-darks", "use-flats", "use-dark-flats", "use-biases"].forEach(id => $(id).addEventListener("change", () => { updateCorrectionStatus(); rememberPaths(); }));
+["flat-filter-map", "flat-map-from", "flat-map-until"].forEach(id => $(id).addEventListener("change", updateCorrectionStatus));
 $("verbose-log").addEventListener("change", () => storage.set("neon-verbose-log", $("verbose-log").checked ? "1" : "0"));
 
 let catalogRequest = 0;
@@ -1934,6 +2027,7 @@ $("output-path").addEventListener("change", () => {
   rememberPaths(); state.calibrationResult = null; state.result = null; state.candidates = [];
   ["stack-preview", "rms-preview", "imaging-preview"].forEach(id => setPreviewImage(id, null));
   $("imaging-preview-panel").classList.remove("visible");
+  $("dso-process-panel").classList.remove("visible"); $("proc-status").textContent = "";
   $("targets").value = ""; $("comparisons").value = ""; $("catalog-links").replaceChildren();
   $("aavso-comparisons").value = ""; $("aavso-check").value = ""; $("aavso-confirm").checked = false;
   $("aavso-links").replaceChildren();

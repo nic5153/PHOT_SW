@@ -663,7 +663,7 @@ def run_survey(config, log=lambda _: None, progress=lambda *_: None):
     output.mkdir(parents=True, exist_ok=True)
     manifest = output/"survey_manifest.json"
     previous = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
-    inputs = config["lights"] or [r.path for r in discover_fits(Path(config["input_dir"]), exclude_roots=[output], exclude_generated=True) if r.frame_type == "light"]
+    inputs = config["lights"] or [r.path for r in discover_fits(Path(config["input_dir"]), exclude_roots=[output], exclude_generated=True, include_archives=False) if r.frame_type == "light"]
     references = [_metadata(p) for p in config["reference_paths"]]
     reference_hashes = set(m["sha256"] for m in references)
     source_hashes = set(reference_hashes)
