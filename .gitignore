@@ -12,3 +12,5 @@ inspection_previews/
 out/
 server.stdout.log
 server.stderr.log
+# Local copies of raw observing data (e.g. rsync'd from the telescope PC's share)
+temp_data/
