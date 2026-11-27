@@ -810,11 +810,14 @@ def _apply_sequence_frame_quality_flags(
         ]
         flags = _merge_flags(
             retained_flags,
+            # Sky level, noise and star flux in ADU differ between camera
+            # modes (HCG/LCG conversion gain), so frames are compared within one.
             _frame_quality_flags_against_baseline(metrics, [
                 dict(item["quality_metrics"]) for item in products
                 if isinstance(item.get("quality_metrics"), dict)
                 and item.get("filter_name") == product.get("filter_name")
                 and item.get("exposure") == product.get("exposure")
+                and item.get("camera_mode") == product.get("camera_mode")
             ]),
         )
         product["quality_flags"] = flags
@@ -1437,6 +1440,12 @@ def _stack_normalization(
     )
 
 
+def _frame_camera_modes(products: list[dict[str, object]], aligned_paths: list[Path]) -> list[object]:
+    """Each aligned frame's camera mode tag from the manifest (None when the run's lights share one mode)."""
+    by_path = {path_key(item["aligned"]): item for item in products if item.get("aligned")}
+    return [by_path.get(path_key(path), {}).get("camera_mode") for path in aligned_paths]
+
+
 def _record_stack_normalization(
     products: list[dict[str, object]],
     aligned_paths: list[Path],
@@ -1675,7 +1684,7 @@ def _build_imaging_products(
         label = f"{filter_name} {exposure:g} s" if split else filter_name
         log(f"DSO color combine: stacking {len(paths)} {label} light(s) with {stack_method} combine")
         normalization = _stack_normalization(products, paths, options, log, detail)
-        mismatched = settings_mismatches(normalization) if normalization else {}
+        mismatched = settings_mismatches(normalization, _frame_camera_modes(products, paths)) if normalization else {}
         if mismatched and len(mismatched) < len(paths) / 2:
             for index in sorted(mismatched):
                 log(f"WARNING: DSO color combine: {paths[index].name} left out of the {label} stack: "
@@ -3130,10 +3139,14 @@ def _dark_subtracted(path: Path, darks: _DarkSelector) -> np.ndarray:
     return data - dark if dark.shape == data.shape else data
 
 
-def _light_masters(group: _DarkGroup, darks: _DarkSelector) -> dict[str, object]:
-    """Manifest record of the masters a light was calibrated with."""
+def _light_masters(group: _DarkGroup, darks: _DarkSelector, camera_mode_tag: str | None) -> dict[str, object]:
+    """Manifest record of a light's own camera mode and the masters it was calibrated with.
+
+    ``camera_mode`` is the light's mode tag among the run's lights (None when
+    they share one mode); quality review and stacking compare frames within it.
+    """
     return {
-        "camera_mode": group.tag or None,
+        "camera_mode": camera_mode_tag,
         "master_dark_used": os.path.abspath(group.path) if group.path is not None else None,
         "master_bias_used": os.path.abspath(group.bias_path) if darks.enabled and group.bias_path is not None else None,
     }
@@ -3247,8 +3260,13 @@ def _run_calibration_pipeline(
     master_bias_path = masters_dir / "master_bias.fits"
     mask_path = bad_pixel_mask_path(config.output_dir)
     lights = sorted(config.lights, key=frame_sort_key)
-    # Light headers with the HCG/LCG/HDR folder-name camera mode, where no card records it.
+    # Light headers with their HCG/LCG/HDR label (mode folder, else a header card).
     light_headers = {path: frame_header(path) for path in lights}
+    # Each light's own camera-mode tag (None when all lights share one mode),
+    # used to compare frame quality and brightness within a mode.
+    light_mode_groups = group_by_mode([(path, light_headers[path]) for path in lights])
+    light_tags = mode_tags([mode for mode, _ in light_mode_groups])
+    light_mode_tags = {path: light_tags[mode] or None for mode, members in light_mode_groups for path in members}
     light_shape = read_fits(config.lights[0])[0].shape
     mode_ignore = ("OFFSET",) if offset_shift else ()
     # One master dark per camera mode and light exposure (e.g. HCG and LCG
@@ -3467,7 +3485,7 @@ def _run_calibration_pipeline(
     # Pointing jumps are judged per night and orientation: re-centring the
     # target between nights is normal and not a registration failure.
     shifts_by_orientation: dict[tuple[bool, str | None], list[tuple[float, float]]] = {}
-    accepted_metrics_by_filter: dict[str, list[dict[str, object]]] = {}
+    accepted_metrics_by_filter: dict[tuple[str, str | None], list[dict[str, object]]] = {}
     written_aligned_paths: list[Path] = []
     wcs_candidates: list[tuple[dict[str, object], Path, fits.Header]] = []
     attempted_wcs_paths: set[Path] = set()
@@ -3526,7 +3544,8 @@ def _run_calibration_pipeline(
             frame_number = job.index + 1
             # Sky level and star counts differ strongly between filters, so the
             # running quality baseline compares a frame only with its own filter.
-            accepted_metrics = accepted_metrics_by_filter.setdefault(job.filter_name, [])
+            # ... and, with HCG and LCG lights in one run, only with its own camera mode.
+            accepted_metrics = accepted_metrics_by_filter.setdefault((job.filter_name, light_mode_tags[light_path]), [])
             if result is None:
                 log(f"Resume checkpoint: reusing aligned light {frame_number:03d}/{total:03d}: {light_path.name}")
                 product = _frame_product(
@@ -3538,7 +3557,7 @@ def _run_calibration_pipeline(
                     previous=existing_by_path.get(path_key(aligned_path)),
                 )
                 product["observing_night"] = night
-                product.update(_light_masters(job.dark_group, darks))
+                product.update(_light_masters(job.dark_group, darks, light_mode_tags[light_path]))
                 written_aligned_paths.append(aligned_path)
                 products.append(product)
                 if product.get("included", True):
@@ -3585,7 +3604,7 @@ def _run_calibration_pipeline(
                 filter_name=infer_filter_name(light_path, result.header),
             )
             product["observing_night"] = night
-            product.update(_light_masters(job.dark_group, darks))
+            product.update(_light_masters(job.dark_group, darks, light_mode_tags[light_path]))
             product["alignment_interpolation"] = interpolation if config.align_frames else None
             if result.dark_scale is not None:
                 product["dark_scale"] = result.dark_scale

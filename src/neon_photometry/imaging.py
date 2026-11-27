@@ -809,7 +809,8 @@ MISMATCH_COLOUR_MIN = 0.06
 MISMATCH_BRIGHTER = 1.6
 
 
-def settings_mismatches(normalization: Sequence[dict | None]) -> dict[int, str]:
+def settings_mismatches(normalization: Sequence[dict | None],
+                        modes: Sequence[object] | None = None) -> dict[int, str]:
     """Frames of one filter and exposure group that were taken with other settings, with the reason.
 
     Cameras and filter wheels sometimes deliver the first frame after a change
@@ -819,6 +820,11 @@ def settings_mismatches(normalization: Sequence[dict | None]) -> dict[int, str]:
     whole frame brighter than any change in transparency can. The group's own
     typical pattern is used, so a reference frame that is itself one of these
     does not hide them.
+
+    ``modes`` gives each frame's camera mode (HCG/LCG...; None when the run
+    has one). Frames of another conversion gain differ in ADU scale by design,
+    so the brightness test compares each frame with its own mode only. The
+    colour test removes each frame's overall scale and stays across modes.
     """
     vectors = [entry.get("star_log_ratios") if entry else None for entry in normalization]
     usable = [index for index, vector in enumerate(vectors) if vector is not None]
@@ -841,13 +847,18 @@ def settings_mismatches(normalization: Sequence[dict | None]) -> dict[int, str]:
                     reasons[index] = (f"its stars' colours do not match the rest of its filter (scatter {spread:.2f} "
                                       f"against {typical:.2f}): taken through another filter")
     scales = [float(entry["scale"]) if entry and entry.get("matched_stars") else None for entry in normalization]
-    known = [value for value in scales if value]
-    if len(known) >= 5:
+    modes = list(modes) if modes is not None else [None] * len(scales)
+    for mode in dict.fromkeys(modes):
+        members = [index for index in range(len(scales)) if modes[index] == mode]
+        known = [scales[index] for index in members if scales[index]]
+        if len(known) < 5:
+            continue
         typical_scale = float(np.median(known))
-        for index, value in enumerate(scales):
+        for index in members:
+            value = scales[index]
             if value and value * MISMATCH_BRIGHTER < typical_scale and index not in reasons:
-                reasons[index] = (f"{typical_scale / value:.1f}x brighter than the rest of its group: a longer exposure "
-                                  "than recorded")
+                reasons[index] = (f"{typical_scale / value:.1f}x brighter than the rest of its group"
+                                  + (f" (camera mode {mode})" if mode else "") + ": a longer exposure than recorded")
     return reasons
 
 

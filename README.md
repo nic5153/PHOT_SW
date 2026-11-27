@@ -153,8 +153,9 @@ ones:
   - Such frames are left out of their stack with a warning and listed in
     `left_out_frames`. A filter-wheel settle delay, or discarding the first
     frame after each change, in the capture software prevents them.
-- **Review:** frame quality is compared only among frames of the same filter
-  and exposure, and the integration table lists each filter's exposure groups.
+- **Review:** frame quality is compared only among frames of the same filter,
+  exposure and camera mode, and the integration table lists each filter's
+  exposure groups.
 - **Stacking:** exposures more than 1.5× apart are stacked separately
   (`<filter>_<s>s_stack.fits`) and merged into `<filter>_stack.fits`, in the
   longest exposure's units. The short stack is scaled by the flux ratio of
@@ -968,14 +969,23 @@ camera (INSTRUME), readout mode (READOUTM, READMODE) and conversion-gain mode
 - **Records:** each calibrated light records its master dark (DARKMAST) and,
   with dark scaling, its bias (BIASMAST). With several modes it also records
   its mode tag (CAMMODE).
-  - The manifest lists `camera_mode`, `master_dark_used` and
-    `master_bias_used` for each frame, and `camera_modes` for the run (each
-    mode's settings, light count, master darks and bias).
+  - The manifest lists, for each frame, `camera_mode` (the light's own mode
+    tag, null when all lights share one mode), `master_dark_used` and
+    `master_bias_used`. For the run it lists `camera_modes`: each mode's
+    settings, light count, master darks and bias.
   - With several modes the log summarizes each mode's lights and masters.
-- **Not per mode:** the bad-pixel mask comes from `master_dark.fits`. Stacks
-  combine every mode of a filter and exposure, normalized to the reference
-  frame. A minority of frames from a mode with a much higher ADU scale (more
-  than 1.6×) can then be left out as "a longer exposure than recorded".
+- **Review and stacking:** a conversion-gain change scales a frame's ADU (the
+  same sky reads several times higher in HCG). So frame quality (sky level,
+  sky noise, star flux) is compared only among frames of the same filter,
+  exposure and camera mode.
+  - **Stack-time check:** the test that leaves out frames brighter than their
+    group ("a longer exposure than recorded") compares each frame only with
+    its own mode. The other-filter check removes each frame's overall scale
+    and still spans modes.
+  - **Normalization:** each frame is scaled to the reference by its stars'
+    flux ratio, and weighted by its noise on that scale, so HCG and LCG frames
+    of one filter and exposure stack together.
+- **Not per mode:** the bad-pixel mask comes from `master_dark.fits`.
 - **Single-master paths:** the single-pass photometry pipeline (`run_pipeline`)
   and the survey build one master dark from all darks, so there darks of
   several modes stop with "Incompatible dark calibration".
