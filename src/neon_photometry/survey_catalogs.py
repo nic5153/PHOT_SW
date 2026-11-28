@@ -76,7 +76,8 @@ def _fetch(url, params, *, post=False, user_agent='NEON-local-survey/1', timeout
     """Query an approved astronomy service.
 
     Gaia DR3 cone searches written for VizieR are answered by the ESA Gaia
-    archive (or, when it fails, the AIP copy of the same table), with VizieR's
+    archive (or, when it fails or answers with something other than a VOTable,
+    such as its web page, the AIP copy of the same table), with VizieR's
     column names, so callers need no change. Another VizieR catalogue that
     fails (HTTP 404/5xx, unreachable) is retried on the CfA mirror only when
     the mirror holds its rows.
@@ -91,7 +92,7 @@ def _fetch(url, params, *, post=False, user_agent='NEON-local-survey/1', timeout
             for attempt in range(2):
                 try:
                     # AIP refuses (406) an Accept header that lists JSON first.
-                    return run(ENDPOINTS[service], request, user_agent=user_agent,
+                    data = run(ENDPOINTS[service], request, user_agent=user_agent,
                                timeout=max(timeout, 30), accept=VOTABLE_ACCEPT)
                 except HTTPError as exc:
                     failure = exc
@@ -101,6 +102,15 @@ def _fetch(url, params, *, post=False, user_agent='NEON-local-survey/1', timeout
                     time.sleep(3.0)
                 except (URLError, TimeoutError, OSError) as exc:
                     failure = exc
+                    break
+                else:
+                    if _is_votable(data):
+                        return data
+                    # In Nov 2026 the ESA TAP address began answering every query
+                    # with its archive web page (HTTP 200, text/html): no table,
+                    # so the next archive is asked instead.
+                    failure = ValueError(f"{urlparse(ENDPOINTS[service]).hostname} answered with "
+                                         f"{_response_kind(data)} instead of a VOTable")
                     break
         raise failure
     try:
@@ -116,6 +126,19 @@ def _fetch(url, params, *, post=False, user_agent='NEON-local-survey/1', timeout
             except (HTTPError, URLError, TimeoutError, OSError):
                 continue
         raise
+
+
+def _is_votable(data: bytes) -> bool:
+    """True when ``data`` is a VOTable document (possibly one reporting a query error)."""
+    head = data[:4096].lstrip(b'\xef\xbb\xbf \t\r\n')
+    return head.startswith(b'<') and b'<votable' in head.lower()
+
+
+def _response_kind(data: bytes) -> str:
+    head = data[:4096].lower()
+    if b'<html' in head or b'<!doctype html' in head:
+        return 'a web page'
+    return 'an empty response' if not data.strip() else 'an unreadable response'
 
 
 def _gaia_adql(params: dict) -> dict:

@@ -186,6 +186,42 @@ class GaiaArchiveFallbackTest(unittest.TestCase):
         self.assertEqual(data, b"<VOTABLE/>")
         self.assertEqual(calls, [survey_catalogs.ENDPOINTS["gaia_esa"]] * 2 + [survey_catalogs.ENDPOINTS["gaia_aip"]])
 
+    def test_aip_job_is_used_when_the_esa_archive_answers_with_a_web_page(self):
+        # Nov 2026: the ESA TAP address answers every query with its archive
+        # web page (HTTP 200), which used to reach the VOTable parser and fail
+        # as "1:0: syntax error" instead of falling back to AIP.
+        page = b"<!doctype html>\n<html lang=\"en\"><head><title>Gaia Science Archive</title></head></html>"
+        calls = []
+
+        def fake_once(url, params, **kwargs):
+            calls.append(url)
+            return page
+
+        def fake_job(url, params, **kwargs):
+            calls.append(url)
+            return b'<?xml version="1.0"?>\n<VOTABLE version="1.3"><RESOURCE/></VOTABLE>'
+
+        with mock.patch.object(survey_catalogs, "_fetch_once", side_effect=fake_once), \
+                mock.patch.object(survey_catalogs, "_fetch_tap_job", side_effect=fake_job):
+            data = survey_catalogs._fetch(survey_catalogs.ENDPOINTS["vizier"],
+                                          {"-source": "I/355/gaiadr3", "-c": "86.7 +0.05", "-c.rm": "37"})
+        self.assertIn(b"<VOTABLE", data)
+        self.assertEqual(calls, [survey_catalogs.ENDPOINTS["gaia_esa"], survey_catalogs.ENDPOINTS["gaia_aip"]])
+
+        # Both archives without a table: the error says so instead of a parser message.
+        with mock.patch.object(survey_catalogs, "_fetch_once", return_value=page), \
+                mock.patch.object(survey_catalogs, "_fetch_tap_job", return_value=b""):
+            with self.assertRaisesRegex(ValueError, "gaia.aip.de answered with an empty response instead of a VOTable"):
+                survey_catalogs._fetch(survey_catalogs.ENDPOINTS["vizier"],
+                                       {"-source": "I/355/gaiadr3", "-c": "86.7 +0.05", "-c.rm": "37"})
+
+    def test_votable_recognised_but_not_web_pages(self):
+        self.assertTrue(survey_catalogs._is_votable(b"<VOTABLE/>"))
+        self.assertTrue(survey_catalogs._is_votable(b'\xef\xbb\xbf<?xml version="1.0"?>\n<!-- c -->\n<votable>'))
+        self.assertFalse(survey_catalogs._is_votable(b"<!doctype html><html><body>Download as VOTable</body></html>"))
+        self.assertFalse(survey_catalogs._is_votable(b"<!doctype html>\n<html><title>Gaia Science Archive</title>"))
+        self.assertFalse(survey_catalogs._is_votable(b""))
+
     def test_tap_job_is_created_polled_and_read(self):
         base = survey_catalogs.ENDPOINTS["gaia_aip"]
         job = base + "/abc123"
