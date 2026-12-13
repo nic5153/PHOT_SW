@@ -704,8 +704,8 @@ async function runPeriodogram() {
 function periodSearchOptions() {
   const fMin = Number($("period-fmin").value), fMax = Number($("period-fmax").value);
   if (!(fMin > 0) || !(fMax > fMin)) throw new Error("Set a maximum frequency above the minimum (cycles/day).");
-  // Other targets of the run serve as check stars.
-  const checks = resultTargets().map(target => target.csv).filter(path => path && path !== $("photometry-csv-select").value);
+  // The server uses the other targets of the same photometry run as check stars (not every light
+  // curve on screen: a reopened folder can also hold the same star from an earlier run).
   return {
     f_min: fMin, f_max: fMax,
     harmonics: Number($("period-harmonics").value),
@@ -714,7 +714,6 @@ function periodSearchOptions() {
     decorrelate: $("period-decorrelate").checked ? ["fwhm", "sky", "shift_x", "shift_y"] : [],
     exclude_flags: $("period-exclude-sky").checked ? ["cloud", "patchy cloud", "low altitude"] : [],
     max_airmass: $("period-max-airmass").value ? Number($("period-max-airmass").value) : null,
-    ...(checks.length ? { check_csvs: checks } : {}),
   };
 }
 
@@ -750,7 +749,7 @@ const TRANSIT_FIELDS = ["transit-planet", "transit-period", "transit-t0", "trans
 
 function transitOptions() {
   const number = id => $(id).value.trim() === "" ? null : Number($(id).value);
-  const checks = resultTargets().map(target => target.csv).filter(path => path && path !== $("photometry-csv-select").value);
+  // Check stars: chosen by the server from the same photometry run (see periodSearchOptions).
   return {
     planet: $("transit-planet").value.trim() || null,
     period: number("transit-period"), t0: number("transit-t0"), t14_hours: number("transit-t14"),
@@ -762,7 +761,6 @@ function transitOptions() {
     exclude_flags: $("transit-exclude-sky").checked ? ["cloud", "patchy cloud", "low altitude"] : [],
     obscode: rememberObscode(),
     aavso_filter: $("transit-aavso-filter").value.trim() || null,
-    ...(checks.length ? { check_csvs: checks } : {}),
   };
 }
 
@@ -1538,14 +1536,19 @@ function renderTargetResult(targetResult) {
   if (targetResult.csv) {
     csv.href = artifactUrl(targetResult.csv);
     csv.classList.remove("disabled");
+    // Every light curve of the run (or of a reopened output folder) is offered; choosing one selects that target.
     const csvSelect = $("photometry-csv-select");
     csvSelect.replaceChildren();
-    const option = document.createElement("option");
-    option.value = targetResult.csv;
-    const targetLabel = targetResult.target?.label || "Selected target";
-    const filters = targetResult.filter_names?.length ? ` · ${targetResult.filter_names.join(",")}` : "";
-    option.textContent = `${targetLabel}${filters} · ${targetResult.detrended ? "detrended" : "raw"}`;
-    csvSelect.appendChild(option);
+    for (const [index, item] of resultTargets().entries()) {
+      if (!item.csv) continue;
+      const option = document.createElement("option");
+      option.value = item.csv;
+      option.dataset.target = String(index);
+      const filters = item.filter_names?.length ? ` · ${item.filter_names.join(",")}` : "";
+      option.textContent = `${item.target?.label || `TARGET-${index + 1}`}${filters} · ${item.detrended ? "detrended" : "raw"}`;
+      csvSelect.appendChild(option);
+    }
+    csvSelect.value = targetResult.csv;
     const filterSelect = $("analysis-filter");
     filterSelect.replaceChildren();
     for (const name of (targetResult.filter_names?.length ? targetResult.filter_names : [""])) {
@@ -1912,6 +1915,12 @@ $("target-result-select").addEventListener("change", (event) => {
   const targets = resultTargets();
   const selected = targets[Number(event.target.value)];
   renderTargetResult(selected);
+});
+$("photometry-csv-select").addEventListener("change", (event) => {
+  const index = event.target.selectedOptions[0]?.dataset.target;
+  if (index === undefined) return;
+  $("target-result-select").value = index;
+  renderTargetResult(resultTargets()[Number(index)]);
 });
 $("stack-preview").addEventListener("click", selectFromPreview);
 $("rms-preview").addEventListener("click", selectFromPreview);

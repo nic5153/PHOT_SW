@@ -175,6 +175,23 @@ class FitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             transit_options({"csv": str(target), "baseline": "5"})
 
+    def test_the_target_from_another_run_is_never_its_own_check_star(self):
+        # An output folder with a single-target run at the top and a target + check run under targets/:
+        # the earlier light curve of the same star shows the transit and must not be used as a check.
+        t, flux, err, airmass, segment = _light_curve(seed=7)
+        target = _write(self.root / "targets" / "01_T" / "photometry.csv", t, flux, err, airmass, segment)
+        earlier = _write(self.root / "photometry.csv", t, flux * 1.001, err, airmass, segment)
+        flat = transit_flux(t, 0.0, Shape(0.1, 10, 0, 3), 0.4, 0.2)
+        check = _write(self.root / "targets" / "02_K" / "photometry.csv", t,
+                       flat * (1 + np.random.default_rng(8).normal(0, 0.002, t.size)), np.full(t.size, 0.002),
+                       airmass, segment)
+        for path, ra in ((target, 317.900118), (earlier, 317.900120), (check, 317.6)):
+            (path.parent / "finder_chart.json").write_text(json.dumps({"measured": {"ra": ra, "dec": 68.402, "x": 1, "y": 1}}))
+        result = analyse_transit(target, check_csvs=[earlier, check], period=TRUE["period"], prayer_bead_shifts=0)
+        self.assertEqual([c["label"] for c in result["checks"]], ["02_K"])
+        self.assertEqual([s["csv"] for s in result["skipped_checks"]], [str(earlier)])
+        self.assertTrue(any("measures the target star itself" in line for line in result["verdict"]), result["verdict"])
+
     def test_planet_lookup_parsing(self):
         row = {"pl_name": "HAT-P-32 b", "pl_orbper": 2.15000820, "pl_orbpererr1": 1.3e-7,
                "pl_tranmid": 2455867.402743, "pl_tranmiderr1": 4.9e-5, "pl_trandur": 3.11, "pl_trandep": 2.3,

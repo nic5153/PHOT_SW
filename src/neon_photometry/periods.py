@@ -587,6 +587,7 @@ def analyse(csv_path: Path, *, check_csvs=(), flux_method: str = "auto", filter_
             else f"too noisy to detect the signal (median error {row['median_err']:.3f} mag; "
                  f"expected {row['expected_snr']:.1f} sigma)")
     checks = []
+    check_csvs, skipped_checks = independent_checks(csv_path, check_csvs)
     for path in check_csvs:
         try:
             check = read_series(Path(path), "psf" if "PSF" in series.flux_label else "aperture", filter_name,
@@ -613,7 +614,8 @@ def analyse(csv_path: Path, *, check_csvs=(), flux_method: str = "auto", filter_
         "corr_with_fwhm": float(np.corrcoef(residual, series.fwhm)[0, 1]) if np.isfinite(series.fwhm).all() else None,
         "corr_with_sky": float(np.corrcoef(residual, series.sky)[0, 1]) if np.isfinite(series.sky).all() else None,
     }
-    result.update({"series": series, "checks": checks, "systematics": systematics, "nights": full_table,
+    result.update({"series": series, "checks": checks, "skipped_checks": skipped_checks,
+                   "systematics": systematics, "nights": full_table,
                    "excluded_frames": dict(raw.excluded), "has_sky_flags": raw.has_sky_flags,
                    "robustness": _robustness(Path(csv_path), series, best, options, filter_name, clip_sigma, quality),
                    "settings": {**options, "decorrelate": list(decorrelate), "clip_sigma": clip_sigma,
@@ -706,6 +708,7 @@ def _verdict(result: dict) -> list[str]:
                   else "FAILS the null test")
         notes.append(f"Check star {check['label']} {status}: {check['full_amplitude_at_f'] * 1000:.1f} ± "
                      f"{check['full_amplitude_err'] * 1000:.1f} mmag at the same frequency ({ratio:.0%} of the target)")
+    notes.extend(skipped_check_notes(result))
     fwhm_power = result["systematics"].get("fwhm_power_at_f")
     if fwhm_power is not None and fwhm_power > 0.2:
         notes.append(f"WARNING: seeing (FWHM) also varies at this frequency (power {fwhm_power:.2f}); "
@@ -736,6 +739,59 @@ def sibling_check_csvs(csv_path: Path) -> list[Path]:
         return []
     return sorted(path for path in csv_path.parent.parent.glob("*/photometry.csv")
                   if path.resolve() != csv_path.resolve())
+
+
+SAME_STAR_ARCSEC = 3.0
+SAME_STAR_PIXELS = 3.0
+
+
+def _measured_position(csv_path: Path) -> dict | None:
+    """Where the star of a photometry CSV was measured, from the finder record written beside it."""
+    try:
+        record = json.loads((Path(csv_path).parent / "finder_chart.json").read_text(encoding="utf-8"))
+        return dict(record.get("measured") or {}) or None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def same_star(first: Path, second: Path) -> bool:
+    """True when two photometry CSVs measure the same star (positions within a few arcsec or pixels).
+
+    One output folder can hold light curves of the same star from different
+    runs, for example a single-target run at the top level and a later
+    target + check-star run under targets/."""
+    a, b = _measured_position(first), _measured_position(second)
+    if not a or not b:
+        return False
+    try:
+        if all(a.get(key) is not None and b.get(key) is not None for key in ("ra", "dec")):
+            ra1, dec1, ra2, dec2 = np.radians([float(a["ra"]), float(a["dec"]), float(b["ra"]), float(b["dec"])])
+            cos_sep = np.sin(dec1) * np.sin(dec2) + np.cos(dec1) * np.cos(dec2) * np.cos(ra1 - ra2)
+            return float(np.degrees(np.arccos(np.clip(cos_sep, -1.0, 1.0)))) * 3600.0 < SAME_STAR_ARCSEC
+        return float(np.hypot(float(a["x"]) - float(b["x"]), float(a["y"]) - float(b["y"]))) < SAME_STAR_PIXELS
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def independent_checks(csv_path: Path, check_csvs) -> tuple[list[Path], list[dict]]:
+    """Check-star CSVs to use, and the ones skipped because they are the target itself.
+
+    A check star that is the target shows the target's own signal and would
+    fail the null test for no reason."""
+    kept, skipped = [], []
+    for path in check_csvs:
+        path = Path(path)
+        if path.resolve() == Path(csv_path).resolve() or same_star(csv_path, path):
+            skipped.append({"label": path.parent.name or path.name, "csv": str(path),
+                            "reason": "same star as the target"})
+        else:
+            kept.append(path)
+    return kept, skipped
+
+
+def skipped_check_notes(result: dict) -> list[str]:
+    return [f"Light curve {item['label']} not used as a check star: it measures the target star itself "
+            f"({item['csv']})" for item in result.get("skipped_checks", [])]
 
 
 def period_search_options(body: dict) -> dict:
@@ -817,6 +873,7 @@ def write_period_search_product(csv_path: Path, output_dir: Path | None = None, 
         "aliases": result["aliases"], "per_night": result["per_night"],
         "maxima": result["maxima"], "ephemeris": result["ephemeris"],
         "checks": [{k: v for k, v in c.items() if k not in ("frequencies", "power")} for c in result["checks"]],
+        "skipped_checks": result.get("skipped_checks", []),
         "systematics": result["systematics"], "robustness": result["robustness"], "verdict": result["verdict"],
     }
     json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -53,6 +54,25 @@ class PlottingAndStatusTests(unittest.TestCase):
             self.assertEqual(result['measurements'], rows)
             self.assertEqual(result['filter_names'], ['L'])
             self.assertEqual(Path(result['csv']), root/'photometry.csv')
+
+    def test_reopened_folder_labels_each_run_and_lists_the_newest_first(self):
+        # A single-target run at the top level, then a target + check-star run under targets/.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()   # Windows CI's temp path is an 8.3 short name
+            rows = [{'filter_name': 'R', 'relative_aperture_flux': 1.0}]
+            folders = [root, root/'targets'/'01_J211136_682407', root/'targets'/'02_J211028_682100']
+            for age, folder in zip((3600, 60, 0), folders):
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder/'photometry.json').write_text(json.dumps(rows))
+                (folder/'photometry.csv').write_text('filter_name,relative_aperture_flux\nR,1.0\n')
+                stamp = 1_800_000_000 - age
+                os.utime(folder/'photometry.json', (stamp, stamp))
+            (root/'finder_chart.json').write_text(json.dumps({'label': 'J211136+682407'}))
+            labels = [item['target']['label'] for item in _saved_photometry(root)['target_results']]
+            self.assertEqual([label.split(' · ')[0] for label in labels],
+                             ['01_J211136_682407', '02_J211028_682100', 'J211136+682407'])
+            self.assertIn('2-target run', labels[0])
+            self.assertIn('single-target run', labels[2])
 
 
 if __name__ == '__main__':

@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 from scipy.optimize import least_squares
 
-from .periods import SKY_FLAGS, _column, _flux_choice, nights
+from .periods import SKY_FLAGS, _column, _flux_choice, independent_checks, nights, skipped_check_notes
 from .transit_submission import clean_obscode, write_submission_files
 
 # Quadratic limb darkening (u1, u2) for a Sun-like star (Teff ~5800 K,
@@ -638,6 +638,7 @@ def analyse_transit(csv_path: Path, *, check_csvs=(), flux_method: str = "auto",
 
     # Null tests and robustness.
     checks = []
+    check_csvs, result["skipped_checks"] = independent_checks(csv_path, check_csvs)
     for path in check_csvs:
         try:
             check = read_transit_data(Path(path), "psf" if "PSF" in data.flux_label else "aperture", filter_name,
@@ -729,6 +730,7 @@ def _verdict(result: dict) -> list[str]:
         status = "passes" if abs(check["sigma"]) < 3 else "FAILS"
         notes.append(f"Check star {check['label']} {status} the null test: depth {check['depth'] * 1000:+.2f} ± "
                      f"{check['depth_err'] * 1000:.2f} ppt with the same transit shape")
+    notes.extend(skipped_check_notes(result))
     for variant in result["robustness"]:
         notes.append(f"With {variant['variant']}: depth {variant['depth_ppt']:.2f} ppt ({variant['depth_ratio']:.0%} of "
                      f"the main result), mid-time shift {variant['tc_shift_min']:+.1f} min")
@@ -850,6 +852,7 @@ def write_transit_product(csv_path: Path, output_dir: Path | None = None, *, obs
         "contacts": result["contacts"], "model_table": result["model_table"], "beta": result["beta"],
         "prayer_bead": result["prayer_bead"], "rms_by_bin": result["rms_by_bin"],
         "checks": [{k: v for k, v in c.items() if k not in ("detrended", "t", "model")} for c in result["checks"]],
+        "skipped_checks": result.get("skipped_checks", []),
         "robustness": result["robustness"], "ephemeris": result["ephemeris"], "verdict": result["verdict"],
         "periodogram": {"method": "transit_fit", "peak_frequency": None, "peak_period": None},
         "submission": write_submission_files(result, csv_path, product_dir, obscode=obscode, aavso_filter=aavso_filter),

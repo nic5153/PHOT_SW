@@ -13,6 +13,7 @@ import threading
 import traceback
 import webbrowser
 from dataclasses import dataclass, field
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -396,34 +397,53 @@ def _epoch_survey_run(config, log, progress):
 
 
 def _saved_photometry(output_dir: Path) -> dict[str, Any] | None:
-    """Reopen local light curves for analysis without rerunning photometry."""
-    products = []
-    paths = [output_dir / 'photometry.json', *sorted((output_dir / 'targets').glob('*/photometry.json'))]
-    for path in paths:
-        csv_path = path.with_suffix('.csv')
-        if not path.is_file() or not csv_path.is_file():
-            continue
-        try:
-            measurements = json.loads(path.read_text(encoding='utf-8'))
-            if not isinstance(measurements, list) or not measurements:
+    """Reopen local light curves for analysis without rerunning photometry.
+
+    A single-target run writes its light curve at the top of the output folder;
+    a run with several targets writes one per target under targets/. A folder
+    can hold both, from different runs, so each light curve is labelled with
+    its star and run, and the most recent run comes first."""
+    runs = []
+    for paths in ([output_dir / 'photometry.json'], sorted((output_dir / 'targets').glob('*/photometry.json'))):
+        products = []
+        for path in paths:
+            csv_path = path.with_suffix('.csv')
+            if not path.is_file() or not csv_path.is_file():
                 continue
-            filters = sorted({str(row.get('filter_name', '')) for row in measurements})
-            noise_path = path.parent / 'noise_diagnostics.json'
-            noise = json.loads(noise_path.read_text(encoding='utf-8')) if noise_path.exists() else None
-        except (OSError, ValueError, TypeError, AttributeError):
-            continue
-        summary = path.parent / 'light_curve_summary.png'
-        finder_png, finder_json = path.parent / 'finder_chart.png', path.parent / 'finder_chart.json'
-        try:
-            finder = json.loads(finder_json.read_text(encoding='utf-8')) if finder_json.exists() else None
-        except (OSError, ValueError):
-            finder = None
-        products.append(dict(csv=str(csv_path.resolve()), measurements=measurements,
-            target={'label': 'Saved light curve' if path.parent == output_dir else path.parent.name},
-            filter_names=filters, noise_diagnostics=noise,
-            summary_plot=str(summary.resolve()) if summary.exists() else None,
-            finder_chart=str(finder_png.resolve()) if finder_png.exists() else None, finder=finder,
-            diagnostic_images=[str(p.resolve()) for p in sorted((path.parent/'diagnostics').glob('*.png'))]))
+            try:
+                measurements = json.loads(path.read_text(encoding='utf-8'))
+                if not isinstance(measurements, list) or not measurements:
+                    continue
+                filters = sorted({str(row.get('filter_name', '')) for row in measurements})
+                noise_path = path.parent / 'noise_diagnostics.json'
+                noise = json.loads(noise_path.read_text(encoding='utf-8')) if noise_path.exists() else None
+                modified = path.stat().st_mtime
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            summary = path.parent / 'light_curve_summary.png'
+            finder_png, finder_json = path.parent / 'finder_chart.png', path.parent / 'finder_chart.json'
+            try:
+                finder = json.loads(finder_json.read_text(encoding='utf-8')) if finder_json.exists() else None
+            except (OSError, ValueError):
+                finder = None
+            star = (finder or {}).get('label') if isinstance(finder, dict) else None
+            products.append(dict(csv=str(csv_path.resolve()), measurements=measurements,
+                target={'label': (star or 'Saved light curve') if path.parent == output_dir else path.parent.name},
+                filter_names=filters, noise_diagnostics=noise,
+                summary_plot=str(summary.resolve()) if summary.exists() else None,
+                finder_chart=str(finder_png.resolve()) if finder_png.exists() else None, finder=finder,
+                diagnostic_images=[str(p.resolve()) for p in sorted((path.parent/'diagnostics').glob('*.png'))],
+                _modified=modified))
+        if products:
+            runs.append(products)
+    runs.sort(key=lambda products: max(p['_modified'] for p in products), reverse=True)
+    for products in runs:
+        when = datetime.fromtimestamp(max(p.pop('_modified') for p in products)).strftime('%Y-%m-%d %H:%M')
+        kind = 'single-target run' if len(products) == 1 and Path(products[0]['csv']).parent.parent.name != 'targets' \
+            else f'{len(products)}-target run'
+        for product in products:
+            product['target']['label'] += f' · {kind}, {when}'
+    products = [product for products in runs for product in products]
     return {'target_results': products} if products else None
 
 
