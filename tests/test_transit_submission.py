@@ -63,7 +63,8 @@ class SubmissionTests(unittest.TestCase):
         header = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in text if line.startswith("#") and "=" in line}
         for key, value in (("#TYPE", "EXOPLANET"), ("#OBSCODE", "ABC1"), ("#DELIM", ","), ("#DATE_TYPE", "BJD_TDB"),
                            ("#STAR_NAME", "TEST-1"), ("#EXOPLANET_NAME", "TEST-1 b"), ("#MEASUREMENT_TYPE", "Rnflux"),
-                           ("#FILTER", "TR"), ("#EXPOSURE_TIME", "120")):
+                           ("#FILTER", "TR"), ("#EXPOSURE_TIME", "120"),
+                           ("#SOFTWARE", "Custom Python photometry pipeline")):
             self.assertEqual(header.get(key), value, key)
         self.assertIn("#DATE,DIFF,ERR,DETREND_1,DETREND_2", text)
         self.assertNotIn(",", header["#NOTES"])

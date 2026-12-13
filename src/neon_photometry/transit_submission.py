@@ -34,9 +34,10 @@ from pathlib import Path
 
 import numpy as np
 
-from . import __version__
-
 SUBMISSION_DIR = "submission"
+# The software credited in submitted files (transit and variable-star AAVSO reports): a generic
+# description, not the workstation's name.
+SOFTWARE = "Custom Python photometry pipeline"
 # AAVSO filter codes for the imaging filters this workstation sees; anything
 # else is written as given and flagged for the observer to confirm.
 AAVSO_FILTERS = {
@@ -277,7 +278,7 @@ def write_submission_files(result: dict, csv_path: Path, product_dir: Path, *, o
         ) if item).replace(",", ";")
         lines = [
             "#TYPE=EXOPLANET", f"#OBSCODE={obscode or ''}", "#SECONDARY_OBSCODES=",
-            f"#SOFTWARE=NEON Astro Console v{__version__}", "#DELIM=,", "#DATE_TYPE=BJD_TDB", "#OBSTYPE=CCD",
+            f"#SOFTWARE={SOFTWARE}", "#DELIM=,", "#DATE_TYPE=BJD_TDB", "#OBSTYPE=CCD",
             f"#STAR_NAME={star}", f"#EXOPLANET_NAME={s['planet']}", f"#BINNING={header.get('binning') or '1x1'}",
             f"#EXPOSURE_TIME={data.exposure_days * 86400:.0f}", f"#NOTES={notes}",
             "#DETREND_PARAMETERS=AIRMASS, AIRMASS CORRECTION FUNCTION", "#MEASUREMENT_TYPE=Rnflux",

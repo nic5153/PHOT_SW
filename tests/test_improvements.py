@@ -134,6 +134,7 @@ class ImprovementsTest(unittest.TestCase):
             result=export_aavso(config,lambda _:None)
             self.assertEqual(result['status'],'review_required')
             lines=Path(result['aavso_report']).read_text().splitlines();rows=[l.split(',') for l in lines if not l.startswith('#')]
+            self.assertIn('#SOFTWARE=Custom Python photometry pipeline',lines)   # a generic credit, not the workstation's name
             self.assertEqual(len(rows),6);self.assertEqual(len(rows[0]),15);self.assertAlmostEqual(float(rows[0][2]),12,places=3)
             self.assertGreater(float(rows[0][3]),0);self.assertEqual(rows[0][5:8],['NO','STD','C'])
             self.assertAlmostEqual(float(rows[0][1]),2460000+15/86400,places=7)

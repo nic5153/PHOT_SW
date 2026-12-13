@@ -12,6 +12,7 @@ from astropy.io import fits
 from .fitsio import read_fits, observation_jd
 from .imaging import infer_filter_name
 from .photometry import aperture_flux_variance
+from .transit_submission import SOFTWARE as SUBMISSION_SOFTWARE
 
 FACTOR = 2.5 / np.log(10)
 FILTERS = {'U','B','V','R','I','J','H','K','TG','TB','TR','CV','CR','SU','SG','SR','SI','SZ'}
@@ -160,7 +161,7 @@ def export_aavso(config: dict, log=print, progress=lambda _:None) -> dict:
         log('AAVSO export blocked: '+'; '.join(issues))
         return {'aavso_report':None,'aavso_validation':str(audit_path),'status':'blocked','issues':issues}
     report_path=export_dir/(slug+'_extended.txt')
-    lines=['#TYPE=EXTENDED',f'#OBSCODE={observer}','#SOFTWARE=NEON Astro Console','#DELIM=,','#DATE=JD','#OBSTYPE=CCD','#NAME,DATE,MAG,MERR,FILT,TRANS,MTYPE,CNAME,CMAG,KNAME,KMAG,AMASS,GROUP,CHART,NOTES']
+    lines=['#TYPE=EXTENDED',f'#OBSCODE={observer}',f'#SOFTWARE={SUBMISSION_SOFTWARE}','#DELIM=,','#DATE=JD','#OBSTYPE=CCD','#NAME,DATE,MAG,MERR,FILT,TRANS,MTYPE,CNAME,CMAG,KNAME,KMAG,AMASS,GROUP,CHART,NOTES']
     ensemble=len(comps)>1
     for row in sorted(rows,key=lambda row:row['jd']):
         uncertainty=float(np.hypot(row['error'],floor))
