@@ -8,9 +8,12 @@ for the observer to check and submit by hand.
   magnitudes, so the file holds BJD_TDB, the differential magnitude (0 at the
   out-of-transit level) and its error, with no header. The time standard is
   chosen on the upload form.
-* AAVSO Exoplanet Database: the header layout the EXOTIC software writes
-  (``#TYPE=EXOPLANET`` ... ``#DATE,DIFF,ERR,DETREND_1,DETREND_2``), with the
-  raw normalised flux, its error, the airmass and the fitted baseline.
+* AAVSO Exoplanet Database: the report format of the Exoplanet WebObs Users
+  Guide (rev. 1.0; the layout EXOTIC writes), ``#TYPE=EXOPLANET`` ...
+  ``#DATE,DIFF,ERR,DETREND_1,DETREND_2``, with the raw normalised flux, its
+  error, the airmass and the fitted baseline. Measurements carry at most 8
+  decimals and errors and detrend values 6, the database's field sizes; a CMOS
+  camera is reported as OBSTYPE=CCD and named in NOTES, as the guide asks.
 
 Both files hold the frames the fit used (cloud-flagged and clipped points left
 out) and the raw, not detrended, differential flux normalised to its
@@ -56,12 +59,12 @@ MAX_DISAGREEMENT_SIGMA = 3.0
 
 
 def clean_obscode(value) -> str | None:
-    """An AAVSO observer code (letters and digits), upper-cased; None when blank."""
+    """An AAVSO observer code (letters and digits, at most 5: the AAVSO limit), upper-cased; None when blank."""
     text = str(value or "").strip().upper()
     if not text:
         return None
-    if not re.fullmatch(r"[A-Z0-9]{1,8}", text):
-        raise ValueError("The AAVSO observer code is 1-8 letters or digits, e.g. ABCD")
+    if not re.fullmatch(r"[A-Z0-9]{1,5}", text):
+        raise ValueError("The AAVSO observer code is 1-5 letters or digits, e.g. ABCD")
     return text
 
 
@@ -111,6 +114,8 @@ def _observation_header(csv_path: Path, frame: str) -> dict:
                         "instrument": header.get("INSTRUME"), "telescope": header.get("TELESCOP"),
                         "focal_length_mm": header.get("FOCALLEN"), "software": header.get("CREATOR") or header.get("SWCREATE"),
                         "egain": header.get("EGAIN"), "date_obs": header.get("DATE-OBS"),
+                        "site_latitude": header.get("SITELAT"), "site_longitude": header.get("SITELONG"),
+                        "site_elevation_m": header.get("SITEELEV"), "filter": header.get("FILTER"),
                     }
             return {}
     return {}
@@ -220,8 +225,11 @@ STATUS_TEXT = {
 
 
 def write_submission_files(result: dict, csv_path: Path, product_dir: Path, *, obscode: str | None = None,
-                           aavso_filter: str | None = None) -> dict:
-    """VarAstro/ETD and AAVSO light-curve files plus a readiness report below ``product_dir/submission``."""
+                           aavso_filter: str | None = None, cmos: bool = True) -> dict:
+    """VarAstro/ETD and AAVSO light-curve files plus a readiness report below ``product_dir/submission``.
+
+    ``cmos``: the camera has a CMOS sensor (nearly every current astronomy camera); the AAVSO file then
+    says so in NOTES while keeping OBSTYPE=CCD, as the AAVSO guide asks."""
     data, fit, s = result["data"], result["fit"], result["summary"]
     folder = Path(product_dir) / SUBMISSION_DIR
     folder.mkdir(parents=True, exist_ok=True)
@@ -267,12 +275,20 @@ def write_submission_files(result: dict, csv_path: Path, product_dir: Path, *, o
                    f"Duration={s['t14_hours'] / 24:.5f}"]
         excluded = ", ".join(f"{n} {k}" for k, n in (s.get("excluded_frames") or {}).items())
         comparisons = _comparisons(Path(csv_path))
+        camera = str(header.get("instrument") or "").strip()
+        residual_ppt = float(np.std((data.flux - fit.model) / level)) * 1000
+        check_notes = [f"check star {c['label']} depth {c['depth'] * 1000:+.1f} +/- {c['depth_err'] * 1000:.1f} ppt"
+                       for c in result.get("checks") or []]
         notes = "; ".join(item for item in (
             f"Differential photometry ({data.flux_label})"
             + (f" against {comparisons} comparison stars" if comparisons else ""),
+            ("CMOS camera" + (f" ({camera})" if camera else "") + " reported as OBSTYPE=CCD") if cmos
+            else (f"camera {camera}" if camera else ""),
             "DIFF is raw normalised flux (not detrended) and DETREND_2 the fitted multiplicative baseline "
             f"({s['baseline']})",
+            f"residual RMS {residual_ppt:.1f} ppt per {data.exposure_days * 86400:.0f} s exposure",
             f"errors scaled x{error_scale:.2f} to the scatter about the fit",
+            *check_notes,
             f"frames left out: {excluded}" if excluded else "",
             "times are exposure midpoints",
         ) if item).replace(",", ";")
@@ -281,11 +297,12 @@ def write_submission_files(result: dict, csv_path: Path, product_dir: Path, *, o
             f"#SOFTWARE={SOFTWARE}", "#DELIM=,", "#DATE_TYPE=BJD_TDB", "#OBSTYPE=CCD",
             f"#STAR_NAME={star}", f"#EXOPLANET_NAME={s['planet']}", f"#BINNING={header.get('binning') or '1x1'}",
             f"#EXPOSURE_TIME={data.exposure_days * 86400:.0f}", f"#NOTES={notes}",
-            "#DETREND_PARAMETERS=AIRMASS, AIRMASS CORRECTION FUNCTION", "#MEASUREMENT_TYPE=Rnflux",
+            "#DETREND_PARAMETERS=AIRMASS, FITTED BASELINE", "#MEASUREMENT_TYPE=Rnflux",
             f"#FILTER={filter_code[0]}", "#PRIORS=" + ",".join(priors), "#RESULTS=" + ",".join(results),
             "#DATE,DIFF,ERR,DETREND_1,DETREND_2",
         ]
-        rows = [f"{t:.8f},{f:.7f},{e:.7f},{(a if np.isfinite(a) else 0.0):.7f},{b:.7f}"
+        # Field sizes of the AAVSO database: the measurement Decimal(15,8), error and detrend values Decimal(12,6).
+        rows = [f"{t:.8f},{f:.7f},{e:.6f},{(a if np.isfinite(a) else 0.0):.6f},{b:.6f}"
                 for t, f, e, a, b in zip(data.t, flux, err, data.airmass, baseline)]
         aavso.write_text("\n".join(lines + rows) + "\n", encoding="utf-8")
         files["aavso"] = str(aavso.resolve())

@@ -358,6 +358,11 @@ class PipelineTest(unittest.TestCase):
             self.assertTrue(all(item["relative_aperture_flux"] for item in measurements))
             self.assertTrue(all(item["relative_psf_flux"] for item in measurements))
             self.assertTrue(Path(result["csv"]).exists())
+            # The comparison stars' positions are kept beside the light curve, for submission packages.
+            sources = json.loads((Path(result["csv"]).parent / "photometry_sources.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(sources["comparisons"]), len(demo["comparisons"]))
+            # The pipeline recentres the target on the star, so the saved position is within a pixel of the click.
+            self.assertAlmostEqual(sources["target"]["x"], float(demo["target"]["x"]), delta=1.0)
             self.assertTrue(Path(result["summary_plot"]).exists())
             self.assertEqual(len(result["diagnostic_images"]), 6)
             self.assertTrue(all(Path(path).exists() for path in result["diagnostic_images"]))

@@ -679,6 +679,7 @@ async function runPeriodogram() {
     if (!current()) return;
     setPreviewImage("periodogram-image", result.plot, true);
     renderSubmission(null);
+    renderPackage(null);
     if (result.method === "period_search") {
       renderPeriodSearch(result);
       setChip("periodogram-chip", "PERIOD SEARCH READY");
@@ -761,7 +762,86 @@ function transitOptions() {
     exclude_flags: $("transit-exclude-sky").checked ? ["cloud", "patchy cloud", "low altitude"] : [],
     obscode: rememberObscode(),
     aavso_filter: $("transit-aavso-filter").value.trim() || null,
+    cmos: $("transit-cmos").checked,
   };
+}
+
+async function generatePackage() {
+  const selection = analysisSelectionKey(), requestId = state.packageRequest = (state.packageRequest || 0) + 1;
+  const current = () => requestId === state.packageRequest && selection === analysisSelectionKey();
+  const button = $("package-button");
+  try {
+    const csv = selectedPhotometryCsv();
+    button.disabled = true;
+    setChip("periodogram-chip", "BUILDING PACKAGE");
+    renderPackage(null, "Fitting the transit and writing the package...");
+    const result = await request("/api/submission-package", {
+      method: "POST",
+      body: JSON.stringify({
+        csv, flux_method: $("analysis-flux").value, filter_name: $("analysis-filter").value || null,
+        database: $("package-database").value, comparisons: parseComparisons(), ...transitOptions(),
+      }),
+    });
+    if (!current()) return;
+    setPreviewImage("periodogram-image", result.fit.plot, true);
+    renderTransitFit(result.fit);
+    renderPackage(result);
+    setChip("periodogram-chip", "PACKAGE READY");
+  } catch (error) {
+    if (!current()) return;
+    renderPackage(null, `Package failed: ${error.message}`);
+    setChip("periodogram-chip", "PACKAGE FAILED");
+  } finally {
+    button.disabled = !$("photometry-csv-select").value;
+  }
+}
+
+function renderPackage(result, message = "") {
+  const box = $("submission-package");
+  box.replaceChildren();
+  box.hidden = !result && !message;
+  if (!result) {
+    if (message) box.textContent = message;
+    return;
+  }
+  for (const pack of result.packages || []) {
+    const heading = document.createElement("h4");
+    heading.textContent = `${pack.title} package`;
+    const status = document.createElement("span");
+    status.className = `status ${pack.status}`;
+    status.textContent = { not_ready: "NOT READY", review: "REVIEW", ready: "READY" }[pack.status] || pack.status;
+    const folder = document.createElement("p");
+    folder.className = "analysis-summary";
+    folder.textContent = `Saved in ${pack.folder}`;
+    box.append(heading, status, folder);
+    if (pack.problems?.length) {
+      const list = document.createElement("ul");
+      for (const text of pack.problems) {
+        const item = document.createElement("li");
+        item.className = "blocker";
+        item.textContent = text;
+        list.append(item);
+      }
+      box.append(list);
+    }
+    const files = document.createElement("ul");
+    for (const file of pack.files || []) {
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = artifactUrl(file.path);
+      link.target = "_blank";
+      link.textContent = file.name;
+      item.append(link, document.createTextNode(` · ${file.role} · ${(file.bytes / 1e6).toFixed(2)} MB`));
+      files.append(item);
+    }
+    box.append(files);
+    if (pack.image_bytes != null) {
+      const note = document.createElement("p");
+      note.className = "analysis-summary";
+      note.textContent = `Images ${(pack.image_bytes / 1e6).toFixed(2)} MB of the 2 MB the AAVSO form allows. README.txt lists what goes in each form field; nothing is uploaded.`;
+      box.append(note);
+    }
+  }
 }
 
 const OBSCODE_KEY = "neon-aavso-obscode";
@@ -1484,6 +1564,7 @@ function finderSummary(finder) {
 function renderTargetResult(targetResult) {
   $("periodogram-button").disabled = !targetResult?.csv;
   $("aas-plot-button").disabled = !targetResult?.csv;
+  $("package-button").disabled = !targetResult?.csv;
   $("meridian-note").textContent = targetResult?.meridian_flip?.transitions?.length
     ? targetResult.meridian_flip.note : "";
   if (!targetResult) {
@@ -1900,6 +1981,7 @@ document.querySelectorAll(".process-grid input[type=range]").forEach(input => in
 }));
 $("photometry-button").addEventListener("click", runPhotometry);
 $("periodogram-button").addEventListener("click", runPeriodogram);
+$("package-button").addEventListener("click", generatePackage);
 $("periodogram-method").addEventListener("change", updatePeriodOptions);
 $("transit-lookup").addEventListener("click", lookupPlanet);
 $("transit-planet").addEventListener("keydown", event => { if (event.key === "Enter") lookupPlanet(); });

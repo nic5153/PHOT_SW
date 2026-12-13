@@ -1480,6 +1480,9 @@ def _write_target_products(
         json.dumps([item.to_dict() for item in measurements], indent=2),
         encoding="utf-8",
     )
+    # The comparison stars' positions, for the field image of a database submission package.
+    from .submission_package import write_sources_record
+    write_sources_record(target_root, target, comparisons)
     summary_path = target_root / "light_curve_summary.png"
     finder = None
     if generate_diagnostics:

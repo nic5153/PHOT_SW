@@ -68,6 +68,15 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual(header.get(key), value, key)
         self.assertIn("#DATE,DIFF,ERR,DETREND_1,DETREND_2", text)
         self.assertNotIn(",", header["#NOTES"])
+        # The AAVSO guide: CMOS cameras are reported as CCD and named in the notes.
+        self.assertEqual(header["#OBSTYPE"], "CCD")
+        self.assertIn("CMOS camera", header["#NOTES"])
+        self.assertIn("residual RMS", header["#NOTES"])
+        self.assertEqual(header["#DETREND_PARAMETERS"], "AIRMASS, FITTED BASELINE")
+        rows = [line.split(",") for line in text if not line.startswith("#")]
+        # Database field sizes: the measurement Decimal(15,8), the error and detrend values Decimal(12,6).
+        self.assertTrue(all(len(value.split(".")[1]) <= 6 for row in rows for value in row[2:]))
+        self.assertTrue(all(len(row[1].split(".")[1]) <= 8 for row in rows))
         data = np.array([[float(v) for v in line.split(",")] for line in text if not line.startswith("#")])
         self.assertEqual(data.shape, (payload["summary"]["points"], 5))
         # Errors are scaled to the scatter: their median matches the residual RMS within 25%.
@@ -141,6 +150,13 @@ class SubmissionTests(unittest.TestCase):
         self.assertIsNone(clean_obscode(""))
         with self.assertRaises(ValueError):
             clean_obscode("AB CD")
+        with self.assertRaises(ValueError):   # AAVSO observer codes have at most 5 characters
+            clean_obscode("ABCDEF")
+
+    def test_a_ccd_camera_is_not_called_cmos(self):
+        csv_path = _write(self.root / "photometry.csv", *_light_curve(seed=9))
+        sub = self._fit(csv_path, **_catalogue(), cmos=False)["submission"]
+        self.assertNotIn("CMOS", Path(sub["files"]["aavso"]).read_text())
 
 
 if __name__ == "__main__":

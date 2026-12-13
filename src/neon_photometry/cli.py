@@ -105,6 +105,14 @@ def _parser() -> argparse.ArgumentParser:
     transit_parser.add_argument("--obscode", help="AAVSO observer code for the AAVSO submission file")
     transit_parser.add_argument("--aavso-filter", dest="aavso_filter",
                                 help="AAVSO filter code (default: TR/TG/TB for RGB imaging filters, CV for L)")
+    transit_parser.add_argument("--ccd", action="store_true",
+                                help="The camera is a CCD (default CMOS: noted in the AAVSO file as the AAVSO guide asks)")
+    transit_parser.add_argument("--package", choices=["aavso", "varastro", "both"],
+                                help="Also write a submission package folder: the files and form values a database's "
+                                     "upload form asks for (AAVSO: report, field image, light curve)")
+    transit_parser.add_argument("--comparison", action="append", dest="comparisons", metavar="LABEL,X,Y",
+                                help="Comparison star to mark on the package's field image (repeatable; default: the "
+                                     "positions the photometry run saved)")
 
     demo_parser = subparsers.add_parser("demo", help="Create a synthetic FITS observing run")
     demo_parser.add_argument("--root", type=Path, default=Path("demo_observing_run"))
@@ -217,8 +225,15 @@ def main() -> None:
                      "check_csvs": [str(p) for p in args.check_csvs] if args.check_csvs else None,
                      "decorrelate": ["fwhm", "sky", "shift_x", "shift_y"] if args.decorrelate else [],
                      "exclude_flags": [] if args.keep_flagged else None,
-                     "obscode": args.obscode, "aavso_filter": args.aavso_filter})
-        result = write_transit_product(args.csv, **transit_options(body))
+                     "obscode": args.obscode, "aavso_filter": args.aavso_filter, "cmos": not args.ccd})
+        packages = []
+        if args.package:
+            from .submission_package import write_submission_package
+            built = write_submission_package(args.csv, database=args.package, comparisons="\n".join(args.comparisons or []),
+                                             **transit_options(body))
+            result, packages = built["fit"], built["packages"]
+        else:
+            result = write_transit_product(args.csv, **transit_options(body))
         for line in result["verdict"]:
             print(f"  - {line}")
         print(f"Figure: {result['plot']}\nSummary: {result['json']}")
@@ -231,6 +246,12 @@ def main() -> None:
         for name, path in submission["files"].items():
             print(f"  {name} file: {path}")
         print(f"  Report: {submission['report']} (nothing has been uploaded)")
+        for package in packages:
+            print(f"\n{package['title']} package: {package['folder']}")
+            for problem in package["problems"]:
+                print(f"  Fix: {problem}")
+            for item in package["files"]:
+                print(f"  {item['role']}: {item['name']} ({item['bytes'] / 1e6:.2f} MB)")
     elif args.command == "demo":
         print(json.dumps(create_demo_dataset(args.root), indent=2))
     elif args.command == "sample":

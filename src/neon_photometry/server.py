@@ -704,11 +704,13 @@ class RequestHandler(BaseHTTPRequestHandler):
     def _serve_artifact(self) -> None:
         query = parse_qs(urlparse(self.path).query)
         path = Path(query.get("path", [""])[0])
-        if not path.exists() or path.suffix.lower() not in {".png", ".csv", ".json", ".fits", ".txt", ".md", ".zip", ".log"}:
+        if not path.exists() or path.suffix.lower() not in {".png", ".jpg", ".csv", ".json", ".fits", ".txt", ".md", ".zip",
+                                                            ".log"}:
             self.send_error(HTTPStatus.NOT_FOUND.value)
             return
         content_type = {
             ".png": "image/png",
+            ".jpg": "image/jpeg",
             ".csv": "text/csv; charset=utf-8",
             ".json": "application/json; charset=utf-8",
             ".fits": "application/fits",
@@ -1199,6 +1201,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self._send_json(write_transit_product(csv_path, output_dir, **transit_options(body)))
                 else:
                     self._send_json(write_periodogram_product(csv_path, method, output_dir, str(body.get("flux_method", "auto")), body.get("filter_name"), str(body.get('time_axis', 'elapsed'))))
+            elif route == "/api/submission-package":
+                # A database submission package from a saved light curve: the transit fit and the files the
+                # upload form asks for, without measuring the images again.
+                from .submission_package import write_submission_package
+                self._send_json(write_submission_package(Path(body["csv"]), database=body.get("database") or "aavso",
+                                                         comparisons=body.get("comparisons"), **transit_options(body)))
             elif route == "/api/aas-plot":
                 csv_path = Path(body["csv"])
                 output_dir = Path(body["output_dir"]) if body.get("output_dir") else None

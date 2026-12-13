@@ -789,6 +789,9 @@
                 <label class="field period-check"><span>Sky conditions</span><span class="inline-check"><input id="transit-exclude-sky" type="checkbox" checked /> Leave out cloudy and low-altitude frames</span></label>
                 <label class="field" title="Written into the AAVSO submission file; nothing is uploaded"><span>AAVSO observer code</span><input id="transit-obscode" maxlength="8" placeholder="optional" autocomplete="off" /></label>
                 <label class="field" title="Blank: TR/TG/TB for RGB imaging filters, CV for L. Use R, V, SR... for photometric filters"><span>AAVSO filter code</span><input id="transit-aavso-filter" maxlength="6" placeholder="auto" autocomplete="off" /></label>
+                <label class="field period-check" title="The AAVSO guide asks for CMOS cameras to be reported as CCD and named in the notes"><span>Camera sensor</span><span class="inline-check"><input id="transit-cmos" type="checkbox" checked /> CMOS (noted in the AAVSO file)</span></label>
+                <label class="field" title="Fits the transit again from the saved light curve (no new photometry) and writes a folder with the files and form values the database's upload form asks for"><span>Submission package</span><select id="package-database"><option value="aavso">AAVSO Exoplanet Database</option><option value="varastro">VarAstro / ETD</option><option value="both">Both</option></select></label>
+                <div class="field"><span>&nbsp;</span><button id="package-button" class="button secondary" type="button" disabled>Generate submission package</button></div>
                 <p id="transit-lookup-status" class="analysis-summary wide">Every fit also measures the other targets of the run as check stars with the same transit shape, and repeats the depth with systematics decorrelated and with the other flux measurement.</p>
               </div>
               <div class="button-pair">
@@ -804,6 +807,7 @@
                 <ul id="period-verdict" class="period-verdict"></ul>
                 <p id="period-links" class="analysis-summary"></p>
                 <div id="transit-submission" class="submission-readiness" aria-live="polite" hidden></div>
+                <div id="submission-package" class="submission-readiness" aria-live="polite" hidden></div>
               </div>
               <div>
                 <h3>American Astronomical Society style figure</h3>
