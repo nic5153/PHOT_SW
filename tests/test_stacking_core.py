@@ -1,6 +1,7 @@
 ﻿import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from astropy.io import fits
@@ -64,6 +65,13 @@ class StackingCoreTest(unittest.TestCase):
             stack, rms = _blockwise_stack_and_rms(paths, lambda _: None, target_memory_mb=1,
                                                   stack_method="winsorized", normalization=norm)
             raw_stack, raw_rms = _blockwise_stack_and_rms(paths, lambda _: None, target_memory_mb=1)
+            # Over the open-file limit, frames are reopened per block: same result.
+            messages = []
+            with mock.patch("neon_photometry.preprocessing._open_file_limit", return_value=4):
+                reopened, reopened_rms = _blockwise_stack_and_rms(paths, messages.append, target_memory_mb=1)
+            np.testing.assert_array_equal(reopened, raw_stack)
+            np.testing.assert_array_equal(reopened_rms, raw_rms)
+            self.assertTrue(any("open-file limit" in m for m in messages))
         truth = 1000 + stars
         x, y = 34 + 36, 34 + 36
         self.assertLess(np.abs(stack - truth)[y - 3:y + 4, x - 3:x + 4].max(), 0.03 * stars[y, x] + 15)

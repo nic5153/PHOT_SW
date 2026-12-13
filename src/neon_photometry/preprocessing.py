@@ -1073,6 +1073,29 @@ def _normalization_rows(entry: dict[str, object], y0: int, y1: int, shape: tuple
     return float(entry.get("scale", 1.0)), np.broadcast_to(surface, (y1 - y0, width)).astype(np.float32)
 
 
+OPEN_FILE_HEADROOM = 128   # descriptors left for logs, sockets and libraries while frames are held open
+
+
+def _open_file_limit(needed: int) -> int | None:
+    """Raise this process's open-file limit towards ``needed`` (Unix soft limit, up to the hard limit).
+
+    Returns the limit now in force, or None where it cannot be read (Windows).
+    """
+    try:
+        import resource
+    except ImportError:
+        return None
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < needed:
+        wanted = needed if hard == resource.RLIM_INFINITY else min(needed, hard)
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+            soft = wanted
+        except (ValueError, OSError):
+            pass
+    return None if soft == resource.RLIM_INFINITY else int(soft)
+
+
 def _blockwise_stack_and_rms(
     aligned_paths: list[Path],
     log: Log,
@@ -1119,13 +1142,24 @@ def _blockwise_stack_and_rms(
     )
     aligned_stack = np.empty(shape, dtype=np.float32)
     rms_map = np.empty(shape, dtype=np.float32)
+    # Keeping every frame open is fastest, but a long run can exceed the open-file limit
+    # (1024 by default on Linux): then each frame is reopened for every block instead.
+    limit = _open_file_limit(len(layouts) + OPEN_FILE_HEADROOM)
+    keep_open = limit is None or len(layouts) + OPEN_FILE_HEADROOM <= limit
+    if not keep_open:
+        log(f"{len(layouts)} frames exceed the open-file limit ({limit}): reopening frames for each block")
     with ExitStack() as stack:
-        streams = [stack.enter_context(layout.path.open("rb")) for layout in layouts]
+        streams = ([stack.enter_context(layout.path.open("rb")) for layout in layouts] if keep_open
+                   else [None] * len(layouts))
         for block_index, y0 in enumerate(range(0, height, chunk_rows), start=1):
             y1 = min(height, y0 + chunk_rows)
             cube = np.empty((len(aligned_paths), y1 - y0, width), dtype=np.float32)
             for frame_index, (stream, layout) in enumerate(zip(streams, layouts)):
-                cube[frame_index] = _read_fits_rows(stream, layout, y0, y1)
+                if stream is None:
+                    with layout.path.open("rb") as frame_stream:
+                        cube[frame_index] = _read_fits_rows(frame_stream, layout, y0, y1)
+                else:
+                    cube[frame_index] = _read_fits_rows(stream, layout, y0, y1)
                 if normalization is not None:
                     scale, background = _normalization_rows(normalization[frame_index], y0, y1, shape)
                     cube[frame_index] *= np.float32(scale)
