@@ -1259,16 +1259,6 @@ async function pollJob() {
       state.poller = null;
       const result = job.result || {};
       if (state.jobMode === "calibration") refreshScout();
-      if (result.kind === 'survey' || result.kind === 'survey_reference') {
-        $("job-title").textContent = result.kind === 'survey_reference' ? 'Survey reference prepared' : 'Survey candidates ready for review';
-        window.dispatchEvent(new CustomEvent('neon-survey-result', {detail:result}));
-        return;
-      }
-      if (result.kind === 'epoch_survey' || result.kind === 'epoch_survey_archive') {
-        $("job-title").textContent = result.kind === 'epoch_survey' ? 'Survey visits processed' : (result.written ? 'Epoch archive written' : 'Epoch archive plan ready');
-        window.dispatchEvent(new CustomEvent('neon-job-finished', {detail:result}));
-        return;
-      }
       if (result.kind === 'calibration_inspection') {
         $("job-title").textContent = "Calibration frames inspected";
         window.dispatchEvent(new CustomEvent('neon-calibration-inspection', {detail: result}));
@@ -2182,6 +2172,6 @@ $("output-path").addEventListener("change", () => {
   updateLiveProducts().catch(error => { $("log-tail").textContent = error.message; });
 });
 
-// Shared with review.js and survey.js (classic scripts loaded after this one).
+// Shared with review.js and zoom.js (classic scripts loaded after this one).
 window.neonApp = { state, request, startPolling, renderCalibrationResult, setChip, artifactUrl, formatMetric, cssVar, updateReadiness };
 document.addEventListener("DOMContentLoaded", boot);

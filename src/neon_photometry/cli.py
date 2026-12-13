@@ -27,42 +27,6 @@ def _parser() -> argparse.ArgumentParser:
     run_parser.add_argument("config", type=Path)
     run_parser.add_argument("--verbose", action="store_true", help="Log per-frame calibration, alignment and plate-solver detail")
 
-    survey_parser = subparsers.add_parser('survey', help='Process closed survey visits or monitor a local FITS directory')
-    survey_parser.add_argument('config', type=Path, help='Survey settings JSON with explicit prior reference paths')
-    survey_parser.add_argument('--watch', action='store_true', help='Keep monitoring until Ctrl+C; leave this process running overnight')
-
-    init_parser = subparsers.add_parser("survey-init", help="Create or update an epoch survey (survey.json)")
-    init_parser.add_argument("root", type=Path, help="Survey directory (archive, products, tables)")
-    init_parser.add_argument("--name")
-    init_parser.add_argument("--object", action="append", dest="objects", help="OBJECT name to collect (repeatable)")
-    init_parser.add_argument("--source", action="append", dest="sources", help="Folder searched for frames (repeatable)")
-    init_parser.add_argument("--exclude", action="append", help="Regex of paths to skip (repeatable)")
-    init_parser.add_argument("--darks", action="append", help="Dark frame folder or file (repeatable)")
-    init_parser.add_argument("--flats", action="append", help="Flat frame folder or file (repeatable)")
-    init_parser.add_argument("--dark-flats", action="append", help="Dark-flat folder or file (repeatable)")
-
-    archive_parser = subparsers.add_parser("survey-archive", help="Pack survey frames into per-night epoch tarballs (lossless)")
-    archive_parser.add_argument("root", type=Path)
-    archive_parser.add_argument("--write", action="store_true", help="Build the archives; without it, only report the plan")
-
-    survey_run_parser = subparsers.add_parser("survey-run", help="Calibrate, subtract and search every unprocessed visit")
-    survey_run_parser.add_argument("root", type=Path)
-    survey_run_parser.add_argument("--epochs", help="Comma-separated epoch ids (default: all)")
-    survey_run_parser.add_argument("--rebuild-reference", action="store_true")
-    survey_run_parser.add_argument("--reprocess", action="store_true", help="Redo visits that are already processed")
-    survey_run_parser.add_argument("--pack", action="store_true", help="Pack finished epochs' products into images.tar")
-    survey_run_parser.add_argument("--inject", type=int, help="Fake sources per visit for completeness tests")
-    survey_run_parser.add_argument("--verbose", action="store_true")
-
-    watch_parser = subparsers.add_parser("survey-watch", help="Process each visit as it closes and alert on candidates")
-    watch_parser.add_argument("root", type=Path)
-    watch_parser.add_argument("--poll", type=float, default=30.0, help="Seconds between scans")
-    watch_parser.add_argument("--quiet-minutes", type=float, default=4.0, help="Close a short visit after this long without frames")
-    watch_parser.add_argument("--verbose", action="store_true")
-
-    status_parser = subparsers.add_parser("survey-status", help="Summarise an epoch survey")
-    status_parser.add_argument("root", type=Path)
-
     period_parser = subparsers.add_parser(
         "period", help="Period search on a photometry CSV (superhumps: night trends fitted, errors, aliases, maxima)")
     period_parser.add_argument("csv", type=Path, help="A target's photometry.csv")
@@ -141,55 +105,6 @@ def main() -> None:
         value = json.loads(args.config.read_text(encoding="utf-8"))
         value["verbose"] = bool(value.get("verbose") or args.verbose)
         print(json.dumps(run_pipeline(PipelineConfig.from_dict(value)), indent=2))
-    elif args.command == 'survey':
-        from .survey import run_survey
-        from .survey_watch import SurveyWatcher
-        def submit(config, runner, label):
-            print(label, flush=True)
-            result = runner(config, lambda message: print(message, flush=True), lambda _: None)
-            print(json.dumps(result, indent=2), flush=True)
-            return True
-        watcher = SurveyWatcher(submit, run_survey, config_path=args.config.with_name(args.config.stem + '.watch.json'))
-        watcher.configure(json.loads(args.config.read_text(encoding='utf-8')))
-        watcher.start(once=not args.watch)
-        try:
-            while watcher.thread is not None and watcher.thread.is_alive():
-                watcher.thread.join(timeout=1)
-        except KeyboardInterrupt:
-            watcher.stop()
-        print(watcher.snapshot()['message'], flush=True)
-    elif args.command == "survey-init":
-        from .epoch_survey import init_survey
-        calibration = None
-        if args.darks or args.flats or args.dark_flats:
-            calibration = {"darks": args.darks or [], "flats": args.flats or [], "dark_flats": args.dark_flats or []}
-        print(json.dumps(init_survey(args.root, name=args.name, objects=args.objects, sources=args.sources,
-                                     exclude=args.exclude, calibration=calibration), indent=2))
-    elif args.command == "survey-archive":
-        from .epoch_survey import load_config, native_path
-        from .survey_archive import archive_epochs
-        config = load_config(args.root)
-        archive_epochs([native_path(s) for s in config["sources"]], native_path(args.root), config["objects"],
-                       exclude=config["exclude"], survey=config["name"], gap_minutes=config["visit_gap_minutes"],
-                       write=args.write)
-    elif args.command == "survey-run":
-        from .epoch_search import run_survey
-        epochs = [e.strip() for e in args.epochs.split(",")] if args.epochs else None
-        result = run_survey(args.root, epochs=epochs, rebuild_reference=args.rebuild_reference, reprocess=args.reprocess,
-                            pack=args.pack, injections=args.inject, verbose=args.verbose,
-                            log=lambda message: print(message, flush=True))
-        print(json.dumps(result, indent=2, default=str))
-    elif args.command == "survey-watch":
-        from .epoch_search import watch_survey
-        try:
-            watch_survey(args.root, poll_seconds=args.poll, quiet_minutes=args.quiet_minutes, verbose=args.verbose,
-                         log=lambda message: print(message, flush=True))
-        except KeyboardInterrupt:
-            print("Survey watch stopped.", flush=True)
-    elif args.command == "survey-status":
-        from .epoch_search import status
-        from .epoch_survey import Survey
-        print(json.dumps(status(Survey(args.root)), indent=2, default=str))
     elif args.command == "period":
         from .periods import period_search_options, write_period_search_product
         options = period_search_options({

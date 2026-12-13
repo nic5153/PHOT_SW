@@ -86,7 +86,7 @@ def _safe(text: str) -> str:
 
 def _observation_header(csv_path: Path, frame: str) -> dict:
     """Binning, instrument and capture software from the first frame's FITS header, when the run's manifest is near."""
-    from .epoch_survey import native_path
+    from .fitsio import native_path
 
     for folder in list(csv_path.parents)[:3]:
         manifest = folder / "calibration_manifest.json"

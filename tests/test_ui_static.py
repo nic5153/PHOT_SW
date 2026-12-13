@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 WEB = Path(__file__).resolve().parents[1] / "web"
-SCRIPTS = ("stretch.js", "app.js", "review.js", "survey.js", "calib_inspect.js")
+SCRIPTS = ("stretch.js", "app.js", "review.js", "zoom.js", "calib_inspect.js")
 # Element IDs the UI exposed before the redesign; app.js and users' muscle memory depend on them.
 LEGACY_IDS = """
 engine-label version demo-button scan-button scan-output-button resume-button stop-button archive-button
@@ -26,12 +26,7 @@ plot-view-status meridian-note noise-floor-summary lightcurve-ai-summary results
 csv-link summary-image diagnostic-image aavso-panel aavso-observer aavso-target aavso-chart aavso-input-filter
 aavso-filter aavso-gain aavso-limit aavso-scatter aavso-comparisons aavso-check aavso-confirm aavso-export aavso-status
 aavso-links light-curve-analysis periodogram-chip photometry-csv-select analysis-flux analysis-filter periodogram-method
-periodogram-button aas-plot-button periodogram-image periodogram-summary aas-plot-image aas-plot-summary survey
-survey-state survey-input survey-output survey-frames survey-gap survey-quiet survey-snr survey-solver survey-catalog
-survey-band survey-gain survey-astrometry survey-observer-code survey-calibration survey-catalog-checks survey-r2-enabled
-survey-r2-endpoint survey-r2-bucket survey-r2-prefix survey-cloud-status survey-references survey-reviewed-paths
-survey-reference-reviewed survey-build-reference survey-equipment survey-settle survey-poll survey-save survey-scan
-survey-process survey-start survey-stop survey-status survey-pending survey-results
+periodogram-button aas-plot-button periodogram-image periodogram-summary aas-plot-image aas-plot-summary
 period-search-options period-verdict period-links finder-image finder-summary transit-options transit-planet
 transit-lookup transit-period transit-t0 transit-t14 transit-depth transit-ars transit-b transit-rstar transit-u1
 transit-u2 transit-baseline transit-airmass transit-decorrelate transit-exclude-sky transit-lookup-status
@@ -63,10 +58,15 @@ class UiStaticTests(unittest.TestCase):
             used |= set(re.findall(r"getElementById\('([a-z0-9-]+)'\)", source))
             used |= set(re.findall(r'getElementById\("([a-z0-9-]+)"\)', source))
             used |= set(re.findall(r'\bel\("([a-z0-9-]+)"\)', source))  # calib_inspect.js
-            # survey.js maps settings to inputs in a table rather than with $().
-            used |= set(re.findall(r'\["(survey-[a-z0-9-]+)"', source))
             missing = sorted(used - known)
             self.assertEqual(missing, [], f"{name} refers to missing element ids")
+
+    def test_survey_ui_is_removed(self):
+        # The M31 epoch survey and its transient watch were removed in Dec 2026.
+        self.assertFalse((WEB / "survey.js").exists())
+        self.assertFalse((WEB / "epoch_survey.js").exists())
+        self.assertNotIn("survey", self.index.lower())
+        self.assertEqual([item for item in self.ids if item.startswith(("survey", "es-"))], [])
 
     def test_scripts_are_loaded_in_dependency_order(self):
         order = [self.index.find(f'src="/{name}"') for name in SCRIPTS]

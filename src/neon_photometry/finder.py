@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .fitsio import read_fits
+from .fitsio import native_path, read_fits
 
 NIGHT_FRAMES = 12   # lowest-sky frames averaged per night
 ZOOM_ARCSEC = 75.0  # half-width of the close-up panels
@@ -37,7 +37,7 @@ def _directions(wcs, x, y):
 
 def _vizier(source: str, ra: float, dec: float, radius_arcmin: float, columns: str, extra: dict | None = None):
     from astropy.io.votable import parse_single_table
-    from .survey_catalogs import ENDPOINTS, _fetch
+    from .remote_catalogs import ENDPOINTS, _fetch
     params = {"-source": source, "-c": f"{ra:.6f} {dec:+.6f}", "-c.rm": f"{radius_arcmin:.2f}", "-out": columns,
               "-out.max": "5000", **(extra or {})}
     return parse_single_table(io.BytesIO(_fetch(ENDPOINTS["vizier"], params, timeout=60))).to_table()
@@ -64,7 +64,6 @@ def _catalogues(ra: float, dec: float, radius_arcmin: float, log) -> tuple[list[
 
 def _night_means(output_dir: Path, x: float, y: float, half: int, flags: dict[str, str]) -> list[dict]:
     """Average of each night's clearest frames, cut around (x, y) on the aligned (stack) grid."""
-    from .epoch_survey import native_path
     manifest = json.loads((output_dir / "calibration_manifest.json").read_text())
     nights: dict[str, list[dict]] = {}
     for frame in manifest.get("frames", []):

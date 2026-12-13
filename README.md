@@ -557,9 +557,8 @@ target's change relative to field stars. Only coordinates are sent to VizieR;
 offline the chart is drawn without catalogues.
 
 Catalogue access: Gaia DR3 cone searches (finder chart, Gaia colour
-calibration, the epoch survey's photometric calibration and vetting) go to
-the ESA Gaia archive, with VizieR's column names, and are retried once when
-the archive is briefly busy. When ESA fails, the same query goes to the
+calibration) go to the ESA Gaia archive, with VizieR's column names, and are
+retried once when the archive is briefly busy. When ESA fails, the same query goes to the
 `gaiadr3.gaia_source` copy at the AIP Potsdam archive (gaia.aip.de), as an
 asynchronous TAP job (submitted, polled, then read; up to 4 minutes), because
 its synchronous mode stops field-wide cones after a few seconds. The CDS VizieR service has answered 404 since early
@@ -793,81 +792,6 @@ Python as `start.sh`):
 .\scripts\run_tests.cmd
 ```
 
-## Epoch transient survey (M31)
-
-A nightly survey of one or more fields, organised like the TESS blind search
-(`tess_blind`): one observing night is one epoch (`e001`, `e002`, ...), each
-visit is normally three back-to-back exposures repeated about hourly, and the
-goal is to find and confirm new point sources (M31 novae) as early as possible.
-
-```powershell
-$env:PYTHONPATH = ".\src"
-# 1. Describe the survey once (written to <root>\survey.json)
-python -m neon_photometry survey-init D:\ASTRO\Astrophotography\M31_Survey --name M31 --object M31 `
-  --source D:\ASTRO\Astrophotography\CameraCCD_1 --source D:\ASTRO\APT_R2_UPLOAD\CameraCCD_1 `
-  --exclude Bulb_Shoot --darks "D:\ASTRO\Astrophotography\Calibration Things\IC5146_Darks\120s" `
-  --flats "D:\ASTRO\Astrophotography\Calibration Things\Flats\Lum" `
-  --dark-flats "D:\ASTRO\Astrophotography\Calibration Things\Dark Flats\Lum"
-# 2. Pack the raw frames into per-night tarballs (lossless; --write to build, originals untouched)
-python -m neon_photometry survey-archive D:\ASTRO\Astrophotography\M31_Survey --write
-# 3. Calibrate, build references, subtract and search every new visit
-python -m neon_photometry survey-run D:\ASTRO\Astrophotography\M31_Survey
-# 4. During the night: process each visit as it closes and raise alerts
-python -m neon_photometry survey-watch D:\ASTRO\Astrophotography\M31_Survey
-```
-
-The same steps are in the **Survey / transient watch** panel of the
-workstation.
-
-**What happens to a visit.** Frames are dark-subtracted (a master dark is
-interpolated or scaled to each exposure), flat-fielded and plate-solved with
-ASTAP (about 0.3 s per frame). Each frame is mapped onto the field's sky grid
-by a polynomial fitted on reference stars, scaled to the reference flux, and
-the visit is stacked with per-pixel rejection of cosmic rays and satellites.
-The sharper of the stack and reference is convolved with an Alard-Lupton
-kernel fitted per tile, and peaks of the PSF matched-filter score image at or
-above `detection_sigma` are vetted. A candidate must persist in at least
-`min_frames` single exposures at `frame_sigma` with consistent flux, must not
-move during the visit (minor planets), must look like the PSF rather than a
-subtraction dipole or a bright-star residual, and must avoid saturation, bad
-pixels and the detector edge. Every peak is kept in `detections.csv` with the
-reasons it passed or failed.
-
-**Fields are a position and a camera angle.** The camera turns 180 degrees at
-the meridian flip, so each pier side gets its own reference (PSF asymmetry,
-flat-field errors and detector defects then cancel). A night at an unusual
-angle is subtracted against the overlapping reference until its own exists.
-References use the sharpest visits, at most five per night, from at least two
-nights, combined with clipping, and are calibrated against Gaia DR3 (a TAN-SIP
-astrometric solution and a G-band zero point; one cached VizieR query per field).
-
-**Candidates.** Detections are associated on the sky across visits, nights
-and fields. Every candidate gets forced photometry on every visit that covers
-it (`candidates/lc/lc_<object>.csv`, with JD, MJD and BJD_TDB, flux, error,
-S/N, magnitude and 5-sigma limit), which gives the last non-detection and any
-pre-discovery signal from the same data. A candidate detected in two visits at
-least 20 minutes apart on one night is `confirmed`; the alert, stamps, light
-curve and a TNS/CBAT-style report draft (`candidates/<object>/report.txt`) are
-written at once. Nothing is submitted anywhere.
-
-**Layout under the survey root:**
-
-| Path | Contents |
-| --- | --- |
-| `epochs/eNNN_<night>.tar`, `epochs/index.json` | raw frames, HCOMPRESS lossless `.fits.fz`, verified pixel-for-pixel |
-| `calibration/` | master darks, flat, bad-pixel mask, `calibration.json` |
-| `fields/fNN/ref/` | `ref.fits`, variance, mask, coverage, `ref_stars.csv`, `gaia.csv`, `ref.json` |
-| `fields/fNN/eNNN/` | per-visit `sci/diff/var/mask.fits.fz` (or `images.tar` once packed), `dates.csv`, night stack `epoch_diff`, `rms_epoch_eNNN`, `chi2_epoch_eNNN` |
-| `candidates/` | `candidates_all.csv`, `detections.csv`, `alerts.csv`, `lc/`, one folder per candidate, `index.html` |
-| `tables/` | `frames.csv`, `visits.csv`, `epochs.csv`, `injections.csv`, `provenance.json` |
-
-Derived images can be regenerated, so they use RICE quantisation q=4 (about
-0.04 sigma of added noise); set `derived_quantize` to 0 for lossless. Raw
-frames are always lossless. `survey-run --inject 50` adds fake sources to
-every visit and writes recovery to `tables/injections.csv` for completeness
-(nova-rate) estimates. `provenance.json` records the software commit, package
-versions, configuration, calibration inputs, references and methods.
-
 ## Linux, WSL And Slurm
 
 The shell launchers run the workstation natively on Linux and also under WSL
@@ -1036,9 +960,9 @@ camera (INSTRUME), readout mode (READOUTM, READMODE) and conversion-gain mode
     flux ratio, and weighted by its noise on that scale, so HCG and LCG frames
     of one filter and exposure stack together.
 - **Not per mode:** the bad-pixel mask comes from `master_dark.fits`.
-- **Single-master paths:** the single-pass photometry pipeline (`run_pipeline`)
-  and the survey build one master dark from all darks, so there darks of
-  several modes stop with "Incompatible dark calibration".
+- **Single-master path:** the single-pass photometry pipeline (`run_pipeline`)
+  builds one master dark from all darks, so there darks of several modes stop
+  with "Incompatible dark calibration".
 
 Masters (darks, flats, dark flats, bias) are a **winsorized sigma-clipped mean**
 (5 sigma), streamed in row blocks so memory stays near 256 MB whatever the

@@ -38,7 +38,6 @@ from .periods import period_search_options, write_period_search_product
 from .transits import lookup_planet, transit_options, write_transit_product
 from .plot_views import render_saved_plot
 from .integration import integration_summary
-from .survey_watch import SurveyWatcher, watch_config
 from .batch import prepare_slurm_job, submit_slurm_job
 from .demo import create_demo_dataset, create_sample_dataset
 from .fitsio import discover_fits, header_has_wcs_hint, observation_jd
@@ -71,8 +70,6 @@ STATIC_FILES = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/stretch.js": ("stretch.js", "text/javascript; charset=utf-8"),
     "/review.js": ("review.js", "text/javascript; charset=utf-8"),
-    "/survey.js": ("survey.js", "text/javascript; charset=utf-8"),
-    "/epoch_survey.js": ("epoch_survey.js", "text/javascript; charset=utf-8"),
     "/zoom.js": ("zoom.js", "text/javascript; charset=utf-8"),
     "/calib_inspect.js": ("calib_inspect.js", "text/javascript; charset=utf-8"),
 }
@@ -243,157 +240,6 @@ def _flat_map_options(body: dict[str, Any]) -> dict[str, Any]:
     return {"flat_filter_map": str(body.get("flat_filter_map") or "labelled").strip().lower(),
             "flat_map_from": observing_night_text(body.get("flat_map_from")),
             "flat_map_until": observing_night_text(body.get("flat_map_until"))}
-
-
-def _run_survey(config, log, progress):
-    from .survey import run_survey
-    return run_survey(config, log, progress)
-
-
-SURVEY = SurveyWatcher(lambda config, runner, label: APP.start(config, runner, label), _run_survey)
-
-
-def _survey_reference(config, log, progress):
-    from .survey import build_reference
-    config = dict(config)
-    reviewed = config.pop('reviewed_paths')
-    if config.get('auto_calibration', True):
-        frames = discover_fits(Path(config['input_dir']), exclude_roots=[config['output_dir']], exclude_generated=True,
-                               include_archives=False)
-        for frame_type, key in [('dark', 'darks'), ('flat', 'flats'), ('dark_flat', 'dark_flats')]:
-            config[key] = [f.path for f in frames if f.frame_type == frame_type]
-    result = build_reference(config, reviewed, log, progress)
-    config['reference_paths'] = result['reference_paths']
-    SURVEY.configure(config)
-    return dict(result, kind='survey_reference')
-
-
-class EpochSurveyService:
-    """The live epoch-survey watcher: one background thread, its own log."""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.thread: threading.Thread | None = None
-        self.stop_event: threading.Event | None = None
-        self.root: str | None = None
-        self.started: float | None = None
-        self.lines: list[str] = []
-
-    def log(self, message: str) -> None:
-        import time
-        with self.lock:
-            self.lines.append(f"{time.strftime('%H:%M:%S')} {message}")
-            del self.lines[:-600]
-
-    def watching(self) -> bool:
-        return self.thread is not None and self.thread.is_alive()
-
-    def start(self, root: str, poll: float, quiet: float) -> None:
-        import time
-        from .epoch_search import watch_survey
-        with self.lock:
-            if self.watching():
-                raise ValueError(f"Already watching {self.root}; stop it first.")
-            self.stop_event, self.root, self.started = threading.Event(), root, time.time()
-            stop = self.stop_event
-
-        def run() -> None:
-            try:
-                watch_survey(Path(root), poll_seconds=poll, quiet_minutes=quiet, stop=stop, log=self.log)
-            except Exception as exc:
-                self.log(f"Watch stopped by an error: {type(exc).__name__}: {exc}")
-            self.log("Watch stopped.")
-
-        self.thread = threading.Thread(target=run, name="neon-epoch-watch", daemon=True)
-        self.thread.start()
-
-    def stop(self) -> None:
-        if self.stop_event is not None:
-            self.stop_event.set()
-
-    def snapshot(self) -> dict[str, Any]:
-        with self.lock:
-            return {"watching": self.watching(), "root": self.root, "started": self.started, "log": self.lines[-250:]}
-
-
-EPOCH_SURVEY = EpochSurveyService()
-EPOCH_SURVEY_SETTINGS = ("name", "objects", "sources", "exclude", "calibration", "frames_per_visit", "visit_gap_minutes",
-                         "detection_sigma", "frame_sigma", "min_frames", "photometric_catalog", "catalog_checks",
-                         "observer_code", "derived_quantize", "injections_per_visit", "r2", "instrument", "telescope",
-                         "alert_webhook")
-
-
-def _csv_rows(path: Path, limit: int | None = None) -> list[dict[str, str]]:
-    import csv
-    if not path.is_file():
-        return []
-    with path.open(encoding="utf-8", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    return rows if limit is None else rows[-limit:]
-
-
-def epoch_survey_snapshot(root_text: str) -> dict[str, Any]:
-    from .epoch_search import status
-    from .epoch_survey import Survey, native_path
-    from .survey_archive import load_index
-    root = native_path(root_text)
-    watch = EPOCH_SURVEY.snapshot()
-    if not (root / "survey.json").is_file():
-        return {"configured": False, "root": str(root), "watch": watch}
-    survey = Survey(root, log=lambda _: None)
-    result = status(survey)
-    references = {}
-    for item in survey.fields["fields"]:
-        reference = survey.reference(item["id"])
-        if reference is not None:
-            meta = reference.meta
-            references[item["id"]] = {"id": meta.get("id"), "visits": len(meta.get("visits", [])), "nights": meta.get("nights"),
-                                      "fwhm_px": meta.get("fwhm"), "pixel_scale": meta.get("pixel_scale_arcsec"),
-                                      "zp": (meta.get("photometry") or {}).get("zp"),
-                                      "astrometry_rms": (meta.get("astrometry") or {}).get("rms_arcsec"),
-                                      "depth": (meta.get("limiting_mag_5sigma") or {}).get("median"), "created": meta.get("created_utc"),
-                                      "preview": str(reference.directory / "ref.fits")}
-    candidates = _csv_rows(root / "candidates" / "candidates_all.csv")
-    for row in candidates:
-        folder = root / "candidates" / row["object"]
-        row["stamps"] = str(folder / "stamps.png") if (folder / "stamps.png").is_file() else None
-        row["lc_plot"] = str(folder / "lc.png") if (folder / "lc.png").is_file() else None
-        row["report_path"] = str(folder / "report.txt") if (folder / "report.txt").is_file() else None
-        row["lc_path"] = str(root / row["lc_file"]) if row.get("lc_file") else None
-    tables = {name: str(path) for name, path in (
-        ("candidates_all.csv", root / "candidates" / "candidates_all.csv"), ("detections.csv", root / "candidates" / "detections.csv"),
-        ("alerts.csv", root / "candidates" / "alerts.csv"), ("frames.csv", root / "tables" / "frames.csv"),
-        ("visits.csv", root / "tables" / "visits.csv"), ("epochs.csv", root / "tables" / "epochs.csv"),
-        ("injections.csv", root / "tables" / "injections.csv"), ("provenance.json", root / "tables" / "provenance.json"),
-        ("survey.log", root / "logs" / "survey.log")) if path.is_file()}
-    calibration = survey.calibration.manifest
-    result.update(configured=True, config=survey.config, references=references, epochs=_csv_rows(root / "tables" / "epochs.csv"),
-                  archive=[{k: e.get(k) for k in ("id", "night", "frame_count", "visit_count", "original_bytes", "archive_bytes")}
-                           for e in load_index(root).get("epochs", [])],
-                  candidates=candidates[:300], alerts=_csv_rows(root / "candidates" / "alerts.csv", 40), tables=tables,
-                  calibration={"darks": [{k: d.get(k) for k in ("file", "exposure", "gain", "offset", "count")} for d in calibration.get("darks", [])],
-                               "flats": [{k: f.get(k) for k in ("file", "filter", "count", "nights")} for f in calibration.get("flats", [])],
-                               "rejected_darks": calibration.get("rejected_darks", []),
-                               "bad_pixels": (calibration.get("bad_pixels") or {}).get("count")},
-                  watch=watch)
-    return result
-
-
-def _epoch_survey_archive(config, log, progress):
-    from .epoch_survey import load_config, native_path
-    from .survey_archive import archive_epochs
-    settings = load_config(config["root"])
-    return dict(archive_epochs([native_path(s) for s in settings["sources"]], native_path(config["root"]), settings["objects"],
-                               exclude=settings["exclude"], survey=settings["name"], gap_minutes=settings["visit_gap_minutes"],
-                               write=bool(config.get("write")), log=log), kind="epoch_survey_archive")
-
-
-def _epoch_survey_run(config, log, progress):
-    from .epoch_search import run_survey
-    return dict(run_survey(Path(config["root"]), epochs=config.get("epochs") or None,
-                           rebuild_reference=bool(config.get("rebuild_reference")), reprocess=bool(config.get("reprocess")),
-                           pack=bool(config.get("pack")), injections=config.get("inject"), verbose=bool(config.get("verbose")),
-                           log=log, progress=progress), kind="epoch_survey")
 
 
 def _saved_photometry(output_dir: Path) -> dict[str, Any] | None:
@@ -778,8 +624,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             label, text = APP.log_text()
             slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_").lower() or "job"
             self._send_text_download(text, f"neon_{slug}.log")
-        elif route == '/api/survey/status':
-            self._send_json(SURVEY.snapshot())
         elif route == "/api/exoplanet-lookup":
             try:  # only the planet name is sent, to the NASA Exoplanet Archive
                 self._send_json(lookup_planet(query.get("name", [""])[0]))
@@ -790,11 +634,6 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(zoom_crop(query.get("path", [""])[0], float(query.get("x", ["nan"])[0]),
                                           float(query.get("y", ["nan"])[0]), int(float(query.get("size", ["96"])[0])),
                                           query.get("contrast", ["auto"])[0]))
-            except (OSError, ValueError, KeyError) as exc:
-                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-        elif route == '/api/epoch-survey/status':
-            try:
-                self._send_json(epoch_survey_snapshot(query.get("root", [""])[0]))
             except (OSError, ValueError, KeyError) as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         elif route == "/api/stretch":
@@ -891,67 +730,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path
         try:
             body = self._read_json()
-            if route.startswith('/api/epoch-survey/'):
-                from .epoch_survey import init_survey, native_path
-                root = str(body.get("root", "")).strip()
-                if not root:
-                    raise ValueError("Choose the survey folder first.")
-                busy_here = EPOCH_SURVEY.watching() and native_path(EPOCH_SURVEY.root or "") == native_path(root)
-                if route == '/api/epoch-survey/config':
-                    if busy_here:
-                        raise ValueError("Stop the live watch before changing its settings.")
-                    init_survey(root, **{key: body[key] for key in EPOCH_SURVEY_SETTINGS if key in body})
-                    self._send_json(epoch_survey_snapshot(root))
-                elif route == '/api/epoch-survey/archive':
-                    self._job_response(APP.start({"root": root, "write": bool(body.get("write"))}, _epoch_survey_archive,
-                                                 "Epoch archive" + (" (write)" if body.get("write") else " plan")))
-                elif route == '/api/epoch-survey/run':
-                    if busy_here:
-                        raise ValueError("The live watch is processing this survey; stop it before a full run.")
-                    self._job_response(APP.start(dict(body, root=root), _epoch_survey_run, "Epoch survey run"))
-                elif route == '/api/epoch-survey/watch':
-                    if body.get("action") == "stop":
-                        EPOCH_SURVEY.stop()
-                    else:
-                        if APP.snapshot()["status"] == "running" and APP.snapshot()["label"].startswith("Epoch survey"):
-                            raise ValueError("An epoch survey run is in progress; wait for it before watching.")
-                        EPOCH_SURVEY.start(root, float(body.get("poll", 30)), float(body.get("quiet_minutes", 4)))
-                    self._send_json(EPOCH_SURVEY.snapshot())
-                else:
-                    self.send_error(HTTPStatus.NOT_FOUND.value)
-            elif route == '/api/survey/config':
-                SURVEY.configure(body)
-                self._send_json(SURVEY.snapshot())
-            elif route in ('/api/survey/start', '/api/survey/process'):
-                if body:
-                    SURVEY.configure(body)
-                self._send_json(SURVEY.start(once=route.endswith('/process')))
-            elif route == '/api/survey/stop':
-                self._send_json(SURVEY.stop())
-            elif route == '/api/survey/scan':
-                if body:
-                    SURVEY.configure(body)
-                with SURVEY.lock:
-                    if SURVEY.running_job or SURVEY.enabled:
-                        raise ValueError('The survey watcher already scans automatically. Stop it before changing or rescanning settings.')
-                    SURVEY.scan()
-                self._send_json(SURVEY.snapshot())
-            elif route == '/api/survey/reference':
-                if SURVEY.snapshot()['enabled'] or SURVEY.snapshot()['running_job']:
-                    raise ValueError('Stop the survey watcher and wait for its science job before rebuilding a reference.')
-                config = watch_config(body)
-                reviewed = [str(Path(p).resolve()) for p in body.get('reviewed_paths', [])]
-                if not reviewed or not body.get('reference_reviewed'):
-                    raise ValueError('Select previously acquired reference exposures and confirm you reviewed them for artifacts and existing candidates.')
-                config.update(reviewed_paths=reviewed)
-                self._job_response(APP.start(config, _survey_reference, 'Build reviewed survey reference'))
-            elif route == '/api/survey/catalog-check':
-                from .survey_catalogs import refresh_packet_catalogs
-                config = dict(SURVEY.config)
-                if not config.get('catalog_checks'):
-                    raise ValueError('Enable named astronomy catalog checks in the survey settings first.')
-                self._send_json(refresh_packet_catalogs(Path(body['packet_path']), config))
-            elif route == "/api/scan":
+            if route == "/api/scan":
                 records = discover_fits(Path(body["root"]), exclude_roots=[body.get('output_dir')], exclude_generated=True)
                 staged = [record.to_dict() for record in records]
                 self._send_json({"frames": staged, "integration": integration_summary(staged)})
@@ -1271,5 +1050,4 @@ def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) 
     except KeyboardInterrupt:
         print("\nShutting down NEON Astro Console")
     finally:
-        SURVEY.stop()
         server.server_close()

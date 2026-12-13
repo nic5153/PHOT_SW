@@ -748,7 +748,7 @@ def _verdict(result: dict) -> list[str]:
 
 def lookup_planet(name: str) -> dict:
     """Ephemeris and geometry from the NASA Exoplanet Archive (only the planet name is sent)."""
-    from .survey_catalogs import ENDPOINTS, _fetch
+    from .remote_catalogs import ENDPOINTS, _fetch
     clean = name.strip().replace("'", "")
     if not clean:
         raise ValueError("Give a planet name, e.g. HAT-P-32 b")

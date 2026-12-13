@@ -286,11 +286,13 @@ class UiServerTests(unittest.TestCase):
             self.post("/api/resume", dict(output_dir=tmp))
             self.assertEqual([path.name for path in captured[-1].biases], ["m.fits"])
 
-    def test_survey_script_is_served(self):
-        with urlopen(self.base + "/survey.js", timeout=10) as response:
-            self.assertEqual(response.status, 200)
-            self.assertIn("javascript", response.headers["Content-Type"])
-            self.assertIn("/api/survey/status", response.read().decode())
+    def test_removed_survey_routes_are_gone(self):
+        for route in ("/survey.js", "/epoch_survey.js", "/api/survey/status", "/api/epoch-survey/status?root=x"):
+            with self.subTest(route=route):
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(self.base + route, timeout=10)
+                caught.exception.close()
+                self.assertEqual(caught.exception.code, 404)
 
 
 if __name__ == "__main__":

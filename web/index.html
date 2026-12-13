@@ -35,7 +35,6 @@
           <a href="#aavso-panel" data-section="aavso-panel"><span class="nav-num">◆</span> AAVSO export</a>
           <p class="nav-group">Tools</p>
           <a href="#activity" data-section="activity"><span class="nav-num">›</span> Pipeline log</a>
-          <a href="#survey" data-section="survey"><span class="nav-num">›</span> Survey / transient watch</a>
           <a href="#batch" data-section="batch"><span class="nav-num">›</span> Cluster batch</a>
           <a href="#diagnostics-panel" data-section="diagnostics-panel"><span class="nav-num">›</span> System check</a>
         </nav>
@@ -839,106 +838,6 @@
             <div class="selection-actions" id="aavso-links"></div>
           </section>
 
-          <section id="survey" class="panel survey-panel">
-            <div class="panel-header"><div><p class="eyebrow">M31 · nightly epochs · hourly visits</p><h2>Survey &amp; transient watch</h2></div><span id="es-state" class="chip">NOT LOADED</span></div>
-            <p class="scout-note">Each night is an epoch (e001, e002, …) archived losslessly as a tarball. Each visit (three exposures, about hourly) is calibrated, registered to the field reference, stacked, PSF-matched and subtracted. A candidate must persist in at least two of its exposures, not move, look like a star, and is confirmed when a second visit the same night sees it. Every candidate gets forced photometry on every visit, so the last non-detection comes from the same data.</p>
-            <div class="survey-controls">
-              <label class="field wide"><span>Survey folder <em>archive, references, products and CSV tables live here</em></span><input id="es-root" value="D:\ASTRO\Astrophotography\M31_Survey" spellcheck="false" /></label>
-              <label class="field"><span>Survey name</span><input id="es-name" value="M31" spellcheck="false" /></label>
-              <label class="field"><span>Target OBJECT names <em>comma separated</em></span><input id="es-objects" value="M31" spellcheck="false" /></label>
-            </div>
-            <div class="selection-actions"><button id="es-load" class="button secondary" type="button">Load survey</button></div>
-            <details class="survey-details" id="es-settings"><summary>Sources, calibration and search settings</summary>
-              <div class="survey-controls">
-                <label class="field wide"><span>Frame source folders <em>one per line; searched recursively, duplicates skipped by checksum</em></span><textarea id="es-sources" rows="3" spellcheck="false"></textarea></label>
-                <label class="field wide"><span>Skip paths matching <em>one regular expression per line</em></span><textarea id="es-exclude" rows="2" spellcheck="false">Bulb_Shoot</textarea></label>
-                <label class="field wide"><span>Dark folders <em>one per line; a dark is interpolated or scaled to each light's exposure</em></span><textarea id="es-darks" rows="2" spellcheck="false"></textarea></label>
-                <label class="field wide"><span>Flat folders</span><textarea id="es-flats" rows="2" spellcheck="false"></textarea></label>
-                <label class="field wide"><span>Dark-flat folders</span><textarea id="es-dark-flats" rows="2" spellcheck="false"></textarea></label>
-                <label class="field"><span>Exposures per visit</span><input id="es-frames" type="number" min="2" value="3" /></label>
-                <label class="field"><span>New visit after gap [minutes]</span><input id="es-gap" type="number" min="1" max="240" step="1" value="20" /></label>
-                <label class="field"><span>Visit-stack detection threshold [σ]</span><input id="es-sigma" type="number" min="3" step="0.5" value="5" /></label>
-                <label class="field"><span>Single-exposure persistence [σ]</span><input id="es-frame-sigma" type="number" min="1.5" step="0.5" value="2.5" /></label>
-                <label class="field"><span>IAU observatory code <em>for minor-planet checks</em></span><input id="es-observer" placeholder="optional" spellcheck="false" /></label>
-                <label class="field"><span>Fake sources per visit <em>completeness tests; 0 = off</em></span><input id="es-inject" type="number" min="0" max="500" value="0" /></label>
-                <label class="field wide"><span>Alert webhook <em>optional HTTPS URL: an ntfy topic, Discord or Slack webhook; receives one line per new or confirmed candidate</em></span><input id="es-webhook" placeholder="https://ntfy.sh/your-private-topic" spellcheck="false" /></label>
-              </div>
-              <div class="toggles survey-toggles">
-                <label><input id="es-gaia" type="checkbox" checked /><span></span> Calibrate magnitudes and astrometry with Gaia DR3 (one VizieR query per field, cached)</label>
-                <label><input id="es-catalogs" type="checkbox" /><span></span> Check new candidates against SIMBAD, VSX, Gaia, PS1, TNS and SkyBoT</label>
-              </div>
-              <p class="scout-note">Catalogue checks send only coordinates and times. Nothing is ever submitted to TNS or CBAT; report drafts are written for you to review.</p>
-              <details class="survey-details"><summary>Cloudflare R2 receiver</summary>
-                <div class="toggles"><label><input id="es-r2" type="checkbox" /><span></span> Receive frames from R2 while the live watch runs</label></div>
-                <div class="survey-controls"><label class="field"><span>R2 S3 endpoint</span><input id="es-r2-endpoint" placeholder="https://ACCOUNT_ID.r2.cloudflarestorage.com" spellcheck="false" /></label><label class="field"><span>Bucket</span><input id="es-r2-bucket" spellcheck="false" /></label><label class="field"><span>Prefix</span><input id="es-r2-prefix" value="m31/" spellcheck="false" /></label><label class="field"><span>Local inbox folder</span><input id="es-r2-inbox" value="D:\ASTRO\APT_R2_UPLOAD" spellcheck="false" /></label></div>
-                <p class="scout-note">Credentials stay in NEON_R2_ACCESS_KEY_ID and NEON_R2_SECRET_ACCESS_KEY. Downloads are SHA-256 verified before the survey sees them.</p>
-              </details>
-              <div class="selection-actions"><button id="es-save" class="button ghost" type="button">Save settings</button></div>
-            </details>
-            <div class="selection-actions">
-              <button id="es-archive-plan" class="button ghost" type="button">Archive plan</button>
-              <button id="es-archive-write" class="button ghost" type="button">Write epoch archive</button>
-              <button id="es-run" class="button secondary" type="button">Process new visits</button>
-              <button id="es-rebuild" class="button ghost" type="button">Rebuild reference</button>
-              <button id="es-watch" class="button primary" type="button">Start live watch</button>
-              <button id="es-unwatch" class="button ghost" type="button">Stop watch</button>
-            </div>
-            <p id="es-status" class="scout-note" role="status" aria-live="polite">Load the survey folder to see epochs, references and candidates. Runs appear in the job console; the live watch keeps its own log below.</p>
-            <div id="es-summary" class="summary-chips"></div>
-            <div class="survey-results">
-              <h3>Alerts</h3><ul id="es-alerts"><li>No alerts yet.</li></ul>
-              <h3>Candidates</h3><div id="es-candidates">No candidates yet.</div>
-              <h3>Epochs</h3><div class="table-wrap compact-table"><table><thead><tr><th>Epoch</th><th>Night</th><th class="num">Frames</th><th class="num">Visits</th><th class="num">Done</th><th class="num">Visit depth</th><th class="num">Night depth</th><th>Archived</th></tr></thead><tbody id="es-epochs"><tr><td colspan="8" class="empty">No epochs yet.</td></tr></tbody></table></div>
-              <h3>Reference &amp; calibration</h3><div id="es-reference" class="scout-note">—</div>
-              <h3>Tables for external analysis</h3><div id="es-tables" class="selection-actions"></div>
-              <details class="survey-details"><summary>Live watch log</summary><pre id="es-watch-log" class="survey-checks">Not watching.</pre></details>
-            </div>
-          </section>
-
-          <section id="survey-legacy" class="panel survey-panel" hidden>
-            <div class="panel-header"><div><p class="eyebrow">Legacy</p><h2>Single-reference survey</h2></div><span id="survey-state" class="chip">STOPPED</span></div>
-            <p class="scout-note">Compare each hourly visit with a reviewed prior reference. Three independent exposures are checked individually before a candidate is listed. Difference images and temporal RMS support discovery review; packets remain local and require human verification.</p>
-            <div class="survey-controls">
-              <label class="field"><span>Survey input directory</span><input id="survey-input" value="C:\Users\nic51\OneDrive\Desktop\CameraCCD_1\M31" spellcheck="false" /></label>
-              <label class="field"><span>Survey output directory</span><input id="survey-output" value="C:\Users\nic51\OneDrive\Desktop\CameraCCD_1\M31\survey_output" spellcheck="false" /></label>
-              <label class="field"><span>Expected exposures per visit</span><input id="survey-frames" type="number" min="3" value="3" /></label>
-              <label class="field"><span>New visit after gap [minutes]</span><input id="survey-gap" type="number" min="1" max="120" step="0.1" value="20" /></label>
-              <label class="field"><span>Wait after last arrival [seconds]</span><input id="survey-quiet" type="number" min="30" value="180" /></label>
-              <label class="field"><span>Minimum individual-frame S/N</span><input id="survey-snr" type="number" min="3" step="0.5" value="5" /></label>
-              <label class="field"><span>Plate solver / executable</span><input id="survey-solver" value="auto" spellcheck="false" /></label>
-              <label class="field"><span>Local photometric catalog CSV <em>optional; calibrated magnitudes require it</em></span><input id="survey-catalog" placeholder="C:\catalogs\M31_comparisons.csv" spellcheck="false" /></label>
-              <label class="field"><span>Reporting passband <em>do not label Luminance as V</em></span><input id="survey-band" placeholder="L / clear / verified standard band" /></label>
-              <label class="field"><span>Measured camera gain [electrons/ADU] <em>not the camera driver gain setting</em></span><input id="survey-gain" type="number" min="0.001" step="any" placeholder="Optional; measured value" /></label>
-              <label class="field"><span>Astrometric systematic uncertainty [arcsec]</span><input id="survey-astrometry" type="number" min="0" step="any" placeholder="Optional; from independent residuals" /></label>
-              <label class="field"><span>MPC observatory code <em>for moving-object checks</em></span><input id="survey-observer-code" placeholder="Optional; otherwise provisional geocentric check" /></label>
-            </div>
-            <div class="toggles survey-toggles">
-              <label><input id="survey-calibration" type="checkbox" checked /><span></span> Use available Darks, Flats and DarkFlats under the input directory</label>
-              <label><input id="survey-catalog-checks" type="checkbox" checked /><span></span> Allow named astronomy catalog / moving-object checks</label>
-            </div>
-            <p class="scout-note">Catalog checks send source coordinates and times to the selected astronomy services, never your image pixels. An unavailable service or no catalog match does not prove a source is new. TNS credentials, when needed, are read from local environment variables.</p>
-            <details class="survey-details"><summary>Cloudflare R2 receiver</summary>
-              <p class="scout-note">Pull completed camera files from your existing bucket into the input folder, then process locally. Keep the local server and laptop uploader running. Keys stay in NEON_R2_ACCESS_KEY_ID and NEON_R2_SECRET_ACCESS_KEY on each machine.</p>
-              <div class="toggles"><label><input id="survey-r2-enabled" type="checkbox" /><span></span> Receive files from my R2 bucket while watching</label></div>
-              <div class="survey-controls"><label class="field"><span>R2 S3 endpoint</span><input id="survey-r2-endpoint" placeholder="https://ACCOUNT_ID.r2.cloudflarestorage.com" spellcheck="false" /></label><label class="field"><span>Bucket name</span><input id="survey-r2-bucket" spellcheck="false" /></label><label class="field"><span>Object prefix</span><input id="survey-r2-prefix" value="m31/" spellcheck="false" /></label></div>
-              <p id="survey-cloud-status" class="scout-note">R2 reception is disabled.</p>
-            </details>
-            <details class="survey-details" open><summary>Prior reference / baseline</summary>
-              <label class="field wide"><span>Reviewed, calibrated reference FITS with valid WCS <em>one full path per line; separate references for different filters</em></span><textarea id="survey-references" rows="3" placeholder="C:\M31_reference\reference_L.fits" spellcheck="false"></textarea></label>
-              <p class="scout-note">A prior source may already be in the reference. Review it and retain its dates; the software never adopts the first discovery visit as a reference automatically.</p>
-              <label class="field wide"><span>Or build a reference from these prior raw exposures <em>one full path per line</em></span><textarea id="survey-reviewed-paths" rows="3" placeholder="Select earlier, good-quality exposures, before the discovery visit" spellcheck="false"></textarea></label>
-              <label class="survey-confirm"><input id="survey-reference-reviewed" type="checkbox" /> I reviewed these prior exposures for artifacts and candidate contamination.</label>
-              <button id="survey-build-reference" class="button secondary" type="button">Build reviewed reference</button>
-            </details>
-            <details class="survey-details"><summary>Equipment details and advanced settings</summary>
-              <label class="field wide"><span>Equipment metadata [JSON] <em>telescope aperture / focal ratio, camera and notes; FITS metadata is also preserved</em></span><textarea id="survey-equipment" rows="3" placeholder='{"telescope": "", "aperture_mm": 0, "focal_ratio": 0, "camera": ""}' spellcheck="false">{}</textarea></label>
-              <div class="survey-controls"><label class="field"><span>File stability interval [seconds]</span><input id="survey-settle" type="number" min="1" value="30" /></label><label class="field"><span>Local rescan interval [seconds]</span><input id="survey-poll" type="number" min="1" value="15" /></label></div>
-            </details>
-            <div class="selection-actions"><button id="survey-save" class="button ghost" type="button">Save settings</button><button id="survey-scan" class="button ghost" type="button">Check directory</button><button id="survey-process" class="button secondary" type="button">Process ready visits once</button><button id="survey-start" class="button primary" type="button">Start nightly watch</button><button id="survey-stop" class="button ghost" type="button">Stop watching</button></div>
-            <p id="survey-status" class="scout-note" role="status" aria-live="polite">Configure a prior reference, then start. Watch mode runs while this local server remains open, including across midnight. It waits for other NEON jobs and never moves or deletes camera files.</p>
-            <div class="survey-results"><h3>Pending exposures</h3><ul id="survey-pending"><li>No scan yet.</li></ul><h3>Visits &amp; candidates</h3><div id="survey-results">No survey products yet.</div></div>
-          </section>
-
           <section id="batch" class="panel batch-panel">
             <div class="panel-header">
               <div>
@@ -978,8 +877,6 @@
     <script src="/app.js"></script>
     <script src="/review.js"></script>
     <script src="/zoom.js"></script>
-    <script src="/survey.js"></script>
-    <script src="/epoch_survey.js"></script>
     <script src="/calib_inspect.js"></script>
   </body>
 </html>

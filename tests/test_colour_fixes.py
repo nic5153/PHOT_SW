@@ -10,7 +10,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from PIL import Image
 
-from neon_photometry import survey_catalogs
+from neon_photometry import remote_catalogs
 from neon_photometry.fitsio import header_has_wcs, header_has_wcs_hint
 from neon_photometry.imaging import repair_saturated_colour, saturated_mask
 from neon_photometry.stretch import channel_sky_offsets, preview_payload, render_artistic
@@ -92,7 +92,7 @@ class NeutralSkyTest(unittest.TestCase):
 
 class CatalogueAccessTest(unittest.TestCase):
     def test_gaia_query_is_translated_for_the_esa_archive(self):
-        request = survey_catalogs._gaia_adql({"-source": "I/355/gaiadr3", "-c": "35.070000 +57.120000",
+        request = remote_catalogs._gaia_adql({"-source": "I/355/gaiadr3", "-c": "35.070000 +57.120000",
                                               "-c.rm": "30.00", "-out": "RA_ICRS DE_ICRS Gmag BP-RP",
                                               "-out.max": "5000", "Gmag": "<16"})
         query = request["QUERY"]
@@ -106,17 +106,17 @@ class CatalogueAccessTest(unittest.TestCase):
 
         def fake(url, params, **kwargs):
             calls.append(url)
-            if url == survey_catalogs.ENDPOINTS["vizier"]:
+            if url == remote_catalogs.ENDPOINTS["vizier"]:
                 raise HTTPError(url, 404, "Not Found", {}, None)
             return b"<VOTABLE/>"
 
-        with mock.patch.object(survey_catalogs, "_fetch_once", side_effect=fake):
-            survey_catalogs._fetch(survey_catalogs.ENDPOINTS["vizier"], {"-source": "B/vsx/vsx", "-c": "1 +1"})
-            self.assertEqual(calls[-1], survey_catalogs.ENDPOINTS["vizier_cfa"])
-            survey_catalogs._fetch(survey_catalogs.ENDPOINTS["vizier"], {"-source": "I/355/gaiadr3", "-c": "1 +1"})
-            self.assertEqual(calls[-1], survey_catalogs.ENDPOINTS["gaia_esa"])
+        with mock.patch.object(remote_catalogs, "_fetch_once", side_effect=fake):
+            remote_catalogs._fetch(remote_catalogs.ENDPOINTS["vizier"], {"-source": "B/vsx/vsx", "-c": "1 +1"})
+            self.assertEqual(calls[-1], remote_catalogs.ENDPOINTS["vizier_cfa"])
+            remote_catalogs._fetch(remote_catalogs.ENDPOINTS["vizier"], {"-source": "I/355/gaiadr3", "-c": "1 +1"})
+            self.assertEqual(calls[-1], remote_catalogs.ENDPOINTS["gaia_esa"])
             with self.assertRaises(HTTPError):   # no silent empty answer from the mirror
-                survey_catalogs._fetch(survey_catalogs.ENDPOINTS["vizier"], {"-source": "II/349/ps1", "-c": "1 +1"})
+                remote_catalogs._fetch(remote_catalogs.ENDPOINTS["vizier"], {"-source": "II/349/ps1", "-c": "1 +1"})
 
 
 if __name__ == "__main__":

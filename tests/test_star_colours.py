@@ -13,7 +13,7 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
 
-from neon_photometry import dso_processing, survey_catalogs
+from neon_photometry import dso_processing, remote_catalogs
 from neon_photometry.dso_processing import (
     CHANNEL_ORDERS, check_channel_order, color_scales_from_gaia, process_image, reference_star_colours,
 )
@@ -178,13 +178,13 @@ class GaiaArchiveFallbackTest(unittest.TestCase):
             self.assertIn("gaiadr3.gaia_source", params["QUERY"])
             return b"<VOTABLE/>"
 
-        with mock.patch.object(survey_catalogs, "_fetch_once", side_effect=fake_once), \
-                mock.patch.object(survey_catalogs, "_fetch_tap_job", side_effect=fake_job), \
-                mock.patch.object(survey_catalogs.time, "sleep"):
-            data = survey_catalogs._fetch(survey_catalogs.ENDPOINTS["vizier"],
+        with mock.patch.object(remote_catalogs, "_fetch_once", side_effect=fake_once), \
+                mock.patch.object(remote_catalogs, "_fetch_tap_job", side_effect=fake_job), \
+                mock.patch.object(remote_catalogs.time, "sleep"):
+            data = remote_catalogs._fetch(remote_catalogs.ENDPOINTS["vizier"],
                                           {"-source": "I/355/gaiadr3", "-c": "35.07 +57.12", "-c.rm": "30"})
         self.assertEqual(data, b"<VOTABLE/>")
-        self.assertEqual(calls, [survey_catalogs.ENDPOINTS["gaia_esa"]] * 2 + [survey_catalogs.ENDPOINTS["gaia_aip"]])
+        self.assertEqual(calls, [remote_catalogs.ENDPOINTS["gaia_esa"]] * 2 + [remote_catalogs.ENDPOINTS["gaia_aip"]])
 
     def test_aip_job_is_used_when_the_esa_archive_answers_with_a_web_page(self):
         # Nov 2026: the ESA TAP address answers every query with its archive
@@ -201,29 +201,29 @@ class GaiaArchiveFallbackTest(unittest.TestCase):
             calls.append(url)
             return b'<?xml version="1.0"?>\n<VOTABLE version="1.3"><RESOURCE/></VOTABLE>'
 
-        with mock.patch.object(survey_catalogs, "_fetch_once", side_effect=fake_once), \
-                mock.patch.object(survey_catalogs, "_fetch_tap_job", side_effect=fake_job):
-            data = survey_catalogs._fetch(survey_catalogs.ENDPOINTS["vizier"],
+        with mock.patch.object(remote_catalogs, "_fetch_once", side_effect=fake_once), \
+                mock.patch.object(remote_catalogs, "_fetch_tap_job", side_effect=fake_job):
+            data = remote_catalogs._fetch(remote_catalogs.ENDPOINTS["vizier"],
                                           {"-source": "I/355/gaiadr3", "-c": "86.7 +0.05", "-c.rm": "37"})
         self.assertIn(b"<VOTABLE", data)
-        self.assertEqual(calls, [survey_catalogs.ENDPOINTS["gaia_esa"], survey_catalogs.ENDPOINTS["gaia_aip"]])
+        self.assertEqual(calls, [remote_catalogs.ENDPOINTS["gaia_esa"], remote_catalogs.ENDPOINTS["gaia_aip"]])
 
         # Both archives without a table: the error says so instead of a parser message.
-        with mock.patch.object(survey_catalogs, "_fetch_once", return_value=page), \
-                mock.patch.object(survey_catalogs, "_fetch_tap_job", return_value=b""):
+        with mock.patch.object(remote_catalogs, "_fetch_once", return_value=page), \
+                mock.patch.object(remote_catalogs, "_fetch_tap_job", return_value=b""):
             with self.assertRaisesRegex(ValueError, "gaia.aip.de answered with an empty response instead of a VOTable"):
-                survey_catalogs._fetch(survey_catalogs.ENDPOINTS["vizier"],
+                remote_catalogs._fetch(remote_catalogs.ENDPOINTS["vizier"],
                                        {"-source": "I/355/gaiadr3", "-c": "86.7 +0.05", "-c.rm": "37"})
 
     def test_votable_recognised_but_not_web_pages(self):
-        self.assertTrue(survey_catalogs._is_votable(b"<VOTABLE/>"))
-        self.assertTrue(survey_catalogs._is_votable(b'\xef\xbb\xbf<?xml version="1.0"?>\n<!-- c -->\n<votable>'))
-        self.assertFalse(survey_catalogs._is_votable(b"<!doctype html><html><body>Download as VOTable</body></html>"))
-        self.assertFalse(survey_catalogs._is_votable(b"<!doctype html>\n<html><title>Gaia Science Archive</title>"))
-        self.assertFalse(survey_catalogs._is_votable(b""))
+        self.assertTrue(remote_catalogs._is_votable(b"<VOTABLE/>"))
+        self.assertTrue(remote_catalogs._is_votable(b'\xef\xbb\xbf<?xml version="1.0"?>\n<!-- c -->\n<votable>'))
+        self.assertFalse(remote_catalogs._is_votable(b"<!doctype html><html><body>Download as VOTable</body></html>"))
+        self.assertFalse(remote_catalogs._is_votable(b"<!doctype html>\n<html><title>Gaia Science Archive</title>"))
+        self.assertFalse(remote_catalogs._is_votable(b""))
 
     def test_tap_job_is_created_polled_and_read(self):
-        base = survey_catalogs.ENDPOINTS["gaia_aip"]
+        base = remote_catalogs.ENDPOINTS["gaia_aip"]
         job = base + "/abc123"
         phases = iter([b"EXECUTING", b"COMPLETED"])
         requests = []
@@ -239,9 +239,9 @@ class GaiaArchiveFallbackTest(unittest.TestCase):
                     return FakeResponse(next(phases), request.full_url)
                 return FakeResponse(b"<VOTABLE>rows</VOTABLE>", request.full_url)
 
-        with mock.patch.object(survey_catalogs, "build_opener", return_value=Opener()), \
-                mock.patch.object(survey_catalogs.time, "sleep"):
-            data = survey_catalogs._fetch_tap_job(base, {"QUERY": "SELECT 1"})
+        with mock.patch.object(remote_catalogs, "build_opener", return_value=Opener()), \
+                mock.patch.object(remote_catalogs.time, "sleep"):
+            data = remote_catalogs._fetch_tap_job(base, {"QUERY": "SELECT 1"})
         self.assertEqual(data, b"<VOTABLE>rows</VOTABLE>")
         self.assertEqual([url for _, url in requests], [base, job + "/phase", job + "/phase", job + "/results/result"])
 
@@ -249,9 +249,9 @@ class GaiaArchiveFallbackTest(unittest.TestCase):
             def open(self, request, timeout=None):
                 return FakeResponse(b"", "https://example.org/job/1")
 
-        with mock.patch.object(survey_catalogs, "build_opener", return_value=Elsewhere()):
+        with mock.patch.object(remote_catalogs, "build_opener", return_value=Elsewhere()):
             with self.assertRaises(ValueError):
-                survey_catalogs._fetch_tap_job(base, {"QUERY": "SELECT 1"})
+                remote_catalogs._fetch_tap_job(base, {"QUERY": "SELECT 1"})
 
 
 class QuadraticBackgroundTest(unittest.TestCase):

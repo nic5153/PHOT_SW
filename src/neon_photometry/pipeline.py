@@ -12,7 +12,7 @@ import numpy as np
 from astropy.io import fits
 from scipy.spatial import cKDTree
 
-from . import dia
+from . import star_detection
 from .archive import sync_tree_to_archive
 from .archives import RAW_EXTRACTION_DIR, extracted_inputs, is_member_path
 from .archives import resolve as resolve_archive_path
@@ -213,7 +213,7 @@ PSF_STAR_COUNT = 25
 
 def _stack_psf_shape(
     residual: np.ndarray,
-    detections: dia.StarList,
+    detections: star_detection.StarList,
     near: StarPosition,
 ) -> tuple[PsfShape | None, list[StarPosition]]:
     """Median Moffat shape of isolated stars around ``near`` (the PSF varies
@@ -267,9 +267,9 @@ def _blend_map(
     toward the companion). Returns the targets, comparisons and the blends,
     all in source-lock coordinates.
     """
-    sky, noise_map = dia.background(np.asarray(image, dtype=np.float32))
+    sky, noise_map = star_detection.background(np.asarray(image, dtype=np.float32))
     residual = np.asarray(image, dtype=np.float64) - sky
-    detections = dia.find_stars(residual, noise=noise_map, fwhm=3.0, threshold=5.0, max_stars=20000)
+    detections = star_detection.find_stars(residual, noise=noise_map, fwhm=3.0, threshold=5.0, max_stars=20000)
     shape, psf_stars = (_stack_psf_shape(residual, detections, (targets or comparisons)[0])
                         if (targets or comparisons) else (None, []))
     if shape is None:

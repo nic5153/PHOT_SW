@@ -17,5 +17,4 @@ dependencies:
   # optional extras (project.optional-dependencies); remove any you do not need
   - photutils>=1.9   # psf
   - pytest>=7.4      # dev
-  - boto3>=1.36      # cloud (Cloudflare R2 survey receiver)
   - pip

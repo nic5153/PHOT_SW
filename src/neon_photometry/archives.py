@@ -6,8 +6,9 @@ from the tarball when it scans an input folder, extracts the frames a run
 needs into the output folder, and deletes those copies when the run ends. The
 tarball itself is never modified, so nothing needs re-tarring.
 
-A frame inside a tarball is addressed as ``<archive>::<member>``, the same
-convention as the survey's epoch archives.
+A frame inside a tarball is addressed as ``<archive>::<member>``. A frame in
+an uncompressed tarball (.tar) can also be read in place, without extracting
+it (calibration inspection does this).
 
 Compression ("zst" is the default when available): on 16-bit camera frames
 zstd level 10 gave 1.74x at ~100 MB/s, gzip 1.60x at 8 MB/s and xz 1.90x at
@@ -446,3 +447,46 @@ def resolve(path: object, mapping: dict[str, Path]) -> Path:
         if key in mapping:
             return mapping[key]
     return Path(path)
+
+
+# --- reading a member in place (uncompressed tarballs) ---------------------------
+
+def is_seekable_member(path: object) -> bool:
+    """A member of an uncompressed tarball (``x.tar::member``), which can be read without extracting it."""
+    text = str(path)
+    return MEMBER_SEPARATOR in text and archive_compression(text.split(MEMBER_SEPARATOR, 1)[0]) == "none"
+
+
+_MEMBER_TABLES: dict[tuple[str, int, int], dict[str, tuple[int, int]]] = {}
+
+
+def _member_table(archive: Path) -> dict[str, tuple[int, int]]:
+    """Data offset and size of every member; cached until the archive changes."""
+    stat = archive.stat()
+    key = (os.path.abspath(archive), stat.st_size, stat.st_mtime_ns)
+    table = _MEMBER_TABLES.get(key)
+    if table is None:
+        with tarfile.open(archive, "r:") as tar:
+            table = {info.name: (info.offset_data, info.size) for info in tar if info.isfile()}
+        if len(_MEMBER_TABLES) > 64:
+            _MEMBER_TABLES.clear()
+        _MEMBER_TABLES[key] = table
+    return table
+
+
+def read_member_bytes(path: object) -> bytes:
+    """The bytes of one member of an uncompressed tarball, read straight from its offset."""
+    archive, member = split_member(path)
+    location = _member_table(archive).get(member)
+    if location is None:
+        raise FileNotFoundError(f"{member} is not a file in {archive}")
+    offset, size = location
+    with archive.open("rb") as stream:
+        stream.seek(offset)
+        return stream.read(size)
+
+
+def open_member(path: object):
+    """HDUList for a FITS frame in an uncompressed tarball (data loaded in memory)."""
+    from astropy.io import fits
+    return fits.open(io.BytesIO(read_member_bytes(path)), memmap=False)

@@ -32,12 +32,26 @@ def frame_sort_key(path: Path) -> tuple[int, int | str, str]:
     return (1, path.name.casefold(), path.as_posix().casefold())
 
 
-def open_fits(path: Path | str) -> fits.HDUList:
-    """Open a FITS file, or a frame stored in a survey epoch archive (``x.tar::member``)."""
-    if "::" in str(path):
-        from .survey_archive import is_archive_member, open_member
+def native_path(value) -> Path:
+    """A path written on Windows (D:\\...) or WSL (/mnt/d/...) for this OS."""
+    text = str(value)
+    if os.name == "nt":
+        match = re.match(r"^/mnt/([a-zA-Z])/(.*)$", text)
+        if match:
+            return Path(f"{match.group(1).upper()}:/{match.group(2)}")
+    else:
+        match = re.match(r"^([a-zA-Z]):[\\/](.*)$", text)
+        if match:
+            return Path(f"/mnt/{match.group(1).lower()}/{match.group(2).replace(chr(92), '/')}")
+    return Path(text)
 
-        if is_archive_member(path):
+
+def open_fits(path: Path | str) -> fits.HDUList:
+    """Open a FITS file, or a frame inside an uncompressed raw-frame tarball (``x.tar::member``)."""
+    if "::" in str(path):
+        from .archives import is_seekable_member, open_member
+
+        if is_seekable_member(path):
             return open_member(path)
     return fits.open(path, memmap=False)
 
@@ -55,7 +69,7 @@ def read_fits(path: Path) -> tuple[np.ndarray, fits.Header]:
 
 
 def read_header(path: Path | str) -> fits.Header:
-    """Header of the first 2D image HDU (works for epoch-archive members too)."""
+    """Header of the first 2D image HDU (works for members of uncompressed tarballs too)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", VerifyWarning)
         with open_fits(path) as hdul:

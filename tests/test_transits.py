@@ -200,7 +200,7 @@ class FitTests(unittest.TestCase):
         parsed = planet_parameters(row)
         self.assertAlmostEqual(parsed["impact"], 6.05 * math.cos(math.radians(88.9)), places=6)
         self.assertAlmostEqual(parsed["expected_depth_ppt"], 23.0)
-        with mock.patch("neon_photometry.survey_catalogs._fetch", return_value=json.dumps([row]).encode()) as fetch:
+        with mock.patch("neon_photometry.remote_catalogs._fetch", return_value=json.dumps([row]).encode()) as fetch:
             self.assertEqual(lookup_planet("HAT-P-32 b")["planet"], "HAT-P-32 b")
             self.assertIn("hat-p-32 b", fetch.call_args[0][1]["query"].lower())
 

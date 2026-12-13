@@ -16,9 +16,9 @@ from astropy.io import fits
 from neon_photometry import pipeline
 from neon_photometry.archives import (
     RAW_EXTRACTION_DIR, archive_frame_headers, create_archive, extract_members, extracted_inputs, is_member_path,
-    resolve, split_member, verify_archive, zstd_backend,
+    is_seekable_member, resolve, split_member, verify_archive, zstd_backend,
 )
-from neon_photometry.fitsio import discover_fits
+from neon_photometry.fitsio import discover_fits, read_fits, read_header
 from neon_photometry.models import CalibrationConfig, PipelineConfig, StarPosition
 from neon_photometry.preprocessing import run_calibration_pipeline
 
@@ -80,6 +80,23 @@ class PackingTest(unittest.TestCase):
             entries = [{"name": "Lights/a.fits", "size": 0, "sha256": "0" * 64}]
             with self.assertRaisesRegex(ValueError, "Verification failed"):
                 verify_archive(archive, entries, log=lambda _: None)
+
+    def test_uncompressed_members_are_read_in_place(self):
+        # Calibration inspection reads selected frames straight from a .tar without extracting them.
+        with tempfile.TemporaryDirectory() as tmp:
+            lights = Path(tmp) / "Darks"
+            data = np.arange(SHAPE[0] * SHAPE[1], dtype=np.float32).reshape(SHAPE)
+            write(lights / "d.fits", data, EXPTIME=2.0, IMAGETYP="Dark")
+            archive = Path(create_archive(lights, compression="none", log=lambda _: None)["archive"])
+            address = f"{archive}::Darks/d.fits"
+            self.assertTrue(is_seekable_member(address))
+            self.assertFalse(is_seekable_member(f"{archive}.gz::Darks/d.fits"))
+            self.assertFalse(is_seekable_member(archive))
+            pixels, header = read_fits(address)
+            np.testing.assert_array_equal(pixels, data)
+            self.assertEqual(read_header(address)["EXPTIME"], 2.0)
+            with self.assertRaises(FileNotFoundError):
+                read_fits(f"{archive}::Darks/missing.fits")
 
     def test_zstd_round_trip_when_available(self):
         if not zstd_backend():

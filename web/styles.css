@@ -262,7 +262,7 @@ kbd {
   color: var(--text); background: var(--warn-soft); border-left: 3px solid var(--warn);
 }
 .subtle-details { margin: 6px 0 12px; }
-.subtle-details > summary, .chart-details > summary, .bulk-panel > summary, .survey-details > summary {
+.subtle-details > summary, .chart-details > summary, .bulk-panel > summary {
   cursor: pointer; color: var(--text-2); font-size: 13px; font-weight: 600; padding: 4px 0; list-style-position: outside;
 }
 .subtle-details > summary:hover, .chart-details > summary:hover, .bulk-panel > summary:hover { color: var(--text); }
@@ -819,31 +819,6 @@ th.num, td.num { text-align: right; }
 }
 .histogram-scale { margin-top: 3px; }
 .histogram-scale [data-histogram="minimum"], .histogram-scale [data-histogram="maximum"] { font-family: var(--font-mono); }
-
-/* ---------- survey ---------- */
-.survey-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0 14px; margin: 12px 0; }
-.survey-details { margin: 12px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
-.survey-details[open] > summary { margin-bottom: 10px; }
-.survey-confirm { display: flex; align-items: center; gap: 10px; margin: 12px 0; font-size: 13.5px; }
-.survey-toggles { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
-.survey-results { margin-top: 18px; display: grid; gap: 10px; }
-.survey-results h3 { font-size: 13px; color: var(--text); margin: 6px 0 0; }
-.survey-results ul { max-height: 240px; overflow: auto; margin: 0; padding-left: 20px; overflow-wrap: anywhere; font-size: 13px; color: var(--text-2); }
-.survey-results ul li { margin: 2px 0; }
-.survey-visit-table { margin: 4px 0 10px; }
-.survey-candidate { margin: 10px 0; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); font-size: 13px; }
-.survey-candidate header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
-.survey-candidate header strong { font-family: var(--font-mono); font-size: 12.5px; overflow-wrap: anywhere; }
-.survey-candidate img { display: block; max-width: 100%; margin: 10px 0; background: var(--image-bg); border-radius: var(--radius-sm); }
-.survey-candidate p { overflow-wrap: anywhere; color: var(--text-2); }
-.survey-candidate dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 6px 14px; margin: 8px 0; }
-.survey-candidate dt { color: var(--text-3); font-size: 12px; }
-.survey-candidate dd { margin: 0; font-variant-numeric: tabular-nums; }
-.survey-candidate details { margin-top: 8px; }
-.survey-candidate details summary { cursor: pointer; color: var(--text-2); font-weight: 600; }
-.survey-candidate .selection-actions { margin: 10px 0 0; }
-.survey-blockers { margin: 6px 0 0; padding-left: 20px; color: var(--text-2); }
-.survey-checks { white-space: pre-wrap; margin: 8px 0 0; padding: 10px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--border); font: 12px/1.5 var(--font-mono); max-height: 260px; overflow: auto; }
 
 /* ---------- batch / footer ---------- */
 .batch-layout { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 16px; }
