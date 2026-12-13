@@ -115,7 +115,7 @@ class SwappedFilterProcessingTest(unittest.TestCase):
             self.assertTrue(step["channel_check"]["applied"])
             self.assertTrue(Path(step["plot"]).exists())
             self.assertTrue(any("R and G stacks are swapped" in line for line in logs))
-            result = fits.getdata(summary["processed"])
+            result = fits.getdata(summary["processed"], memmap=False)   # processing again replaces this file
             x, y = positions[int(np.argmax(colours))]          # the reddest star comes out red
             core = (slice(y - 3, y + 4), slice(x - 3, x + 4))
             self.assertGreater(result[0][core].sum(), 1.5 * result[1][core].sum())

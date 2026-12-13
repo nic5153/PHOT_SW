@@ -249,7 +249,7 @@ def _write_index(survey: Survey, rows: list) -> None:
             f'<td>{html.escape(s["status"])}<br><small>{html.escape(s["type"])}</small></td>'
             f'<td>{ra_hms}<br>{dec_dms}</td><td>{_iso(s["first_detection_jd"]) or ""}</td>'
             f'<td>{"" if mag is None else f"{mag:.2f}"}</td><td>{s["n_detections"]}/{s["n_visits_covered"]}</td>'
-            f'<td>{"" if s["max_snr"] is None else f"{s["max_snr"]:.1f}"}</td>'
+            f'<td>{"" if s["max_snr"] is None else format(s["max_snr"], ".1f")}</td>'
             f'<td><small>{html.escape(", ".join(sorted(set(s.get("flag_counts", {})) | set(s.get("reasons", {})))))}</small></td>'
             f'<td class="images">{images}</td>'
             f'<td>{"<a href=" + chr(34) + item["object"] + "/report.txt" + chr(34) + ">report</a>" if files else ""} '

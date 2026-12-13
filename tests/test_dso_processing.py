@@ -147,7 +147,7 @@ class ProcessImageTest(unittest.TestCase):
             logs = []
             summary = process_image(imaging, {"color": "stars", "noise_reduction": 0.5, "star_reduction": 0.3,
                                               "sharpen": 0.2, "scnr": 0.5}, log=logs.append)
-            processed = fits.getdata(summary["processed"])
+            processed = fits.getdata(summary["processed"], memmap=False)   # a mapped file cannot be deleted on Windows
             self.assertEqual(processed.shape, (3, SHAPE[0], SHAPE[1] - 9))
             self.assertTrue(np.isfinite(processed).all())
             self.assertEqual([step["step"] for step in summary["steps"]],

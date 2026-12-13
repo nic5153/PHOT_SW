@@ -125,7 +125,11 @@ class FitTests(unittest.TestCase):
         # 180 points of 2.5 ppt with b free: simulations give ~1.2 ppt and a depth pull spread of ~0.7-1.0.
         self.assertLess(s["depth_err_ppt"], 1.8)
         self.assertGreater(s["depth_err_ppt"], 0.5)
-        self.assertIn("airmass", s["baseline"])     # BIC picks the airmass term that is really there
+        # The simulated airmass is a quadratic in time, so a degree-2 polynomial describes it almost as well;
+        # which of the two BIC ranks first varies with the numpy/scipy build. The airmass model must be
+        # among the equally good ones (delta BIC < 2).
+        self.assertTrue(any("airmass" in row["baseline"] and row["delta_bic"] < 2
+                            for row in result["model_table"]), result["model_table"])
         self.assertTrue(result["coverage"]["ingress_observed"] and result["coverage"]["egress_observed"])
 
     def test_catalogue_shape_and_ephemeris_give_o_minus_c(self):

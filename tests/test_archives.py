@@ -49,7 +49,7 @@ def sha(path):
 class PackingTest(unittest.TestCase):
     def test_pack_verify_and_originals_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
-            lights = Path(tmp) / "Lights"
+            lights = Path(tmp).resolve() / "Lights"   # Windows CI's temp path is an 8.3 short name
             rng = np.random.default_rng(1)
             files = [write(lights / ("L" if i < 2 else "R") / f"light_{i:02d}.fits", star_field((0, 0), rng),
                            EXPTIME=60.0, FILTER="L" if i < 2 else "R") for i in range(4)]

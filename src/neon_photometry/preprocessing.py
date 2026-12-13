@@ -3191,10 +3191,15 @@ def run_calibration_pipeline(
 def _record_archive_sources(output_dir: Path, manifest: dict[str, object],
                             mapping: dict[str, Path]) -> dict[str, object]:
     """Point the manifest's raw-frame paths at their tarball members instead of the deleted extracted copies."""
-    original = {os.path.abspath(path): member for member, path in mapping.items()}
+    # The manifest holds resolved paths; compare canonical forms so a symlinked
+    # output folder, a Windows 8.3 short name or a different letter case still match.
+    def canonical(value: object) -> str:
+        return os.path.normcase(os.path.realpath(str(value)))
+
+    original = {canonical(path): member for member, path in mapping.items()}
 
     def persistent(value: object) -> object:
-        return original.get(os.path.abspath(str(value)), value) if value else value
+        return original.get(canonical(value), value) if value else value
 
     for frame in manifest.get("frames", []) or []:
         if frame.get("source"):

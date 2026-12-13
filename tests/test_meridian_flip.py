@@ -153,7 +153,7 @@ class MeridianFlipTest(unittest.TestCase):
                 moved_image(True,.55,(3,-2))[0],image_from_positions()]
         self.assertEqual(select_reference_index(iter(sample)),1)
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp); paths=[]
+            root=Path(tmp).resolve(); paths=[]   # Windows CI's temp path is an 8.3 short name
             for i,image in enumerate(sample):
                 p=root/f'light_{i}.fits';fits.writeto(p,image);paths.append(p)
             result=run_calibration_pipeline(CalibrationConfig([],[],paths,root/'out',solve_wcs=False),log=lambda _:None)

@@ -44,7 +44,7 @@ class PlottingAndStatusTests(unittest.TestCase):
 
     def test_completed_light_curve_reopens_without_a_running_job(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()   # Windows CI's temp path is an 8.3 short name
             rows = [{'filter_name': 'L', 'relative_aperture_flux': 1.2}]
             (root/'photometry.json').write_text(json.dumps(rows))
             self.assertIsNone(_saved_photometry(root))

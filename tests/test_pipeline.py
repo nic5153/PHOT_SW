@@ -859,7 +859,7 @@ class PipelineTest(unittest.TestCase):
 
     def test_recovery_quality_scan_reports_progress_and_reuses_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
-            root = Path(temporary_directory)
+            root = Path(temporary_directory).resolve()   # Windows CI's temp path is an 8.3 short name
             rng = np.random.default_rng(2381)
             paths = []
             for index in range(3):

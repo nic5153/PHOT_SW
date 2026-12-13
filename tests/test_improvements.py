@@ -83,7 +83,7 @@ class ImprovementsTest(unittest.TestCase):
 
     def test_legacy_metrics_are_remeasured(self):
         with tempfile.TemporaryDirectory() as directory:
-            p=Path(directory)/'a.fits';fits.writeto(p,np.ones((32,32),dtype=np.float32))
+            p=Path(directory).resolve()/'a.fits';fits.writeto(p,np.ones((32,32),dtype=np.float32))   # Windows CI's temp path is an 8.3 short name
             results=_scan_recovery_quality_metrics([p],{str(p.resolve()):{'quality_metrics':{'detected_sources':250}}},lambda _:None,lambda _:None)
             self.assertEqual(results[str(p.resolve())]['quality_version'],2)
 

@@ -1,4 +1,5 @@
 """Drizzle, deconvolution, starless processing, star-layer tools, star-mode viewing and 16-bit TIFF export."""
+import io
 import struct
 import tempfile
 import unittest
@@ -198,7 +199,8 @@ class StarViewTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ramp = np.linspace(0, 1, 50 * 40).reshape(40, 50)
             path = write_tiff16(Path(tmp) / "grey.tif", ramp)
-            with Image.open(path) as image:
+            # Read from bytes: Pillow memory-maps an uncompressed file, and a mapped file cannot be deleted on Windows.
+            with Image.open(io.BytesIO(path.read_bytes())) as image:
                 data = np.asarray(image, dtype=float)
             self.assertEqual(data.shape, (40, 50))
             self.assertAlmostEqual(float(data.max()), 65535.0)

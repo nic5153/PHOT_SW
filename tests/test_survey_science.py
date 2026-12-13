@@ -13,7 +13,7 @@ from neon_photometry.survey import run_survey, build_reference, validate_survey_
 class SurveyScienceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()   # Windows CI's temp path is an 8.3 short name
         self.rng = np.random.default_rng(129)
         self.yy, self.xx = np.indices((128, 128))
         self.base = np.full((128, 128), 300.)
