@@ -672,7 +672,7 @@
                 <label><input id="align" type="checkbox" checked /><span></span> Star-pattern alignment / meridian-flip correction</label>
                 <label><input id="diagnostics" type="checkbox" checked /><span></span> Full PSF diagnostic reports</label>
               </div>
-              <p class="scout-note">Transit analysis defaults to raw differential flux. Polynomial or Savitzky–Golay detrending can change transit depth; use only after inspecting the out-of-transit baseline. Times are UTC midpoint JD, not BJD_TDB.</p>
+              <p class="scout-note">Transit analysis defaults to raw differential flux. Polynomial or Savitzky–Golay detrending can change transit depth; use only after inspecting the out-of-transit baseline. Light-curve plots use the UTC midpoint JD; the photometry CSV also has <code>bjd_tdb</code> (barycentric, TDB), which the transit fit and its submission files use.</p>
               <p id="photometry-readiness" class="readiness" aria-live="polite">Prepare a reference field, then select a target and comparison stars.</p>
               <button id="photometry-button" class="button primary analysis-button" type="button" disabled>Measure light curves</button>
             </article>
@@ -787,6 +787,8 @@
                 <label class="field"><span>Airmass term</span><select id="transit-airmass"><option value="auto">Automatic (BIC)</option><option value="on">Always</option><option value="off">Never</option></select></label>
                 <label class="field period-check"><span>Systematics</span><span class="inline-check"><input id="transit-decorrelate" type="checkbox" /> Decorrelate seeing, sky, position</span></label>
                 <label class="field period-check"><span>Sky conditions</span><span class="inline-check"><input id="transit-exclude-sky" type="checkbox" checked /> Leave out cloudy and low-altitude frames</span></label>
+                <label class="field" title="Written into the AAVSO submission file; nothing is uploaded"><span>AAVSO observer code</span><input id="transit-obscode" maxlength="8" placeholder="optional" autocomplete="off" /></label>
+                <label class="field" title="Blank: TR/TG/TB for RGB imaging filters, CV for L. Use R, V, SR... for photometric filters"><span>AAVSO filter code</span><input id="transit-aavso-filter" maxlength="6" placeholder="auto" autocomplete="off" /></label>
                 <p id="transit-lookup-status" class="analysis-summary wide">Every fit also measures the other targets of the run as check stars with the same transit shape, and repeats the depth with systematics decorrelated and with the other flux measurement.</p>
               </div>
               <div class="button-pair">
@@ -801,6 +803,7 @@
                 <p id="periodogram-summary" class="analysis-summary">Select a CSV and run a periodogram.</p>
                 <ul id="period-verdict" class="period-verdict"></ul>
                 <p id="period-links" class="analysis-summary"></p>
+                <div id="transit-submission" class="submission-readiness" aria-live="polite" hidden></div>
               </div>
               <div>
                 <h3>American Astronomical Society style figure</h3>

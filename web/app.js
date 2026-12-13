@@ -678,6 +678,7 @@ async function runPeriodogram() {
     const result = await request("/api/periodogram", { method: "POST", body: JSON.stringify(body) });
     if (!current()) return;
     setPreviewImage("periodogram-image", result.plot, true);
+    renderSubmission(null);
     if (result.method === "period_search") {
       renderPeriodSearch(result);
       setChip("periodogram-chip", "PERIOD SEARCH READY");
@@ -759,8 +760,59 @@ function transitOptions() {
     baseline: $("transit-baseline").value, airmass: $("transit-airmass").value,
     decorrelate: $("transit-decorrelate").checked ? ["fwhm", "sky", "shift_x", "shift_y"] : [],
     exclude_flags: $("transit-exclude-sky").checked ? ["cloud", "patchy cloud", "low altitude"] : [],
+    obscode: rememberObscode(),
+    aavso_filter: $("transit-aavso-filter").value.trim() || null,
     ...(checks.length ? { check_csvs: checks } : {}),
   };
+}
+
+const OBSCODE_KEY = "neon-aavso-obscode";
+function rememberObscode() {
+  const code = $("transit-obscode").value.trim().toUpperCase();
+  try { code ? localStorage.setItem(OBSCODE_KEY, code) : localStorage.removeItem(OBSCODE_KEY); } catch { /* private mode */ }
+  return code || null;
+}
+try { $("transit-obscode").value = localStorage.getItem(OBSCODE_KEY) || ""; } catch { /* private mode */ }
+
+function renderSubmission(submission) {
+  const box = $("transit-submission");
+  box.replaceChildren();
+  box.hidden = !submission;
+  if (!submission) return;
+  const heading = document.createElement("h4");
+  heading.textContent = "Database submission files";
+  const status = document.createElement("span");
+  status.className = `status ${submission.status}`;
+  status.textContent = submission.status_text;
+  box.append(heading, status);
+  for (const [title, items, kind] of [["Must fix before submitting", submission.blockers, "blocker"],
+    ["Look at before submitting", submission.review, "warn"],
+    ["Check yourself (cannot be checked from the data)", submission.manual, ""]]) {
+    if (!items?.length) continue;
+    const label = document.createElement("div");
+    label.textContent = title;
+    const list = document.createElement("ul");
+    for (const text of items) {
+      const item = document.createElement("li");
+      item.textContent = text;
+      if (kind) item.classList.add(kind);
+      list.append(item);
+    }
+    box.append(label, list);
+  }
+  const links = document.createElement("p");
+  links.className = "analysis-summary";
+  for (const [label, path] of [["VarAstro / ETD file", submission.files?.varastro], ["AAVSO file", submission.files?.aavso],
+    ["Readiness report (with the VarAstro form values)", submission.report]]) {
+    if (!path) continue;
+    const link = document.createElement("a");
+    link.href = artifactUrl(path);
+    link.textContent = label;
+    link.target = "_blank";
+    links.append(link, document.createTextNode("  "));
+  }
+  links.append(document.createTextNode("Nothing is uploaded; these files are for you to check and submit."));
+  box.append(links);
 }
 
 async function lookupPlanet() {
@@ -809,6 +861,7 @@ function renderTransitFit(result) {
     link.target = "_blank";
     links.append(link, document.createTextNode("  "));
   }
+  renderSubmission(result.submission);
 }
 
 function updatePeriodOptions() {

@@ -23,6 +23,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from .periods import SKY_FLAGS, _column, _flux_choice, nights
+from .transit_submission import clean_obscode, write_submission_files
 
 # Quadratic limb darkening (u1, u2) for a Sun-like star (Teff ~5800 K,
 # log g 4.5), approximate; set u1/u2 for other stars.
@@ -811,6 +812,8 @@ def transit_options(body: dict) -> dict:
         "flux_method": str(body.get("flux_method") or "auto"), "filter_name": body.get("filter_name") or None,
         "baseline": baseline, "airmass": airmass, "decorrelate": list(decorrelate), "exclude_flags": flags,
         "planet": body.get("planet") or None,
+        "obscode": clean_obscode(body.get("obscode")),
+        "aavso_filter": str(body.get("aavso_filter") or "").strip().upper() or None,
     }
     for key in ("period", "t0", "t14_hours", "a_rs", "impact", "expected_depth_ppt", "stellar_radius", "u1", "u2",
                 "max_airmass", "period_err", "t0_err"):
@@ -820,7 +823,9 @@ def transit_options(body: dict) -> dict:
     return options
 
 
-def write_transit_product(csv_path: Path, output_dir: Path | None = None, **options) -> dict:
+def write_transit_product(csv_path: Path, output_dir: Path | None = None, *, obscode: str | None = None,
+                          aavso_filter: str | None = None, **options) -> dict:
+    """Fit, figure, detrended table and the database submission files with their readiness report."""
     csv_path = Path(csv_path)
     result = analyse_transit(csv_path, **options)
     product_dir = output_dir or csv_path.parent / "analysis"
@@ -847,6 +852,7 @@ def write_transit_product(csv_path: Path, output_dir: Path | None = None, **opti
         "checks": [{k: v for k, v in c.items() if k not in ("detrended", "t", "model")} for c in result["checks"]],
         "robustness": result["robustness"], "ephemeris": result["ephemeris"], "verdict": result["verdict"],
         "periodogram": {"method": "transit_fit", "peak_frequency": None, "peak_period": None},
+        "submission": write_submission_files(result, csv_path, product_dir, obscode=obscode, aavso_filter=aavso_filter),
     }
     js.write_text(json.dumps(payload, indent=2, default=_json_default), encoding="utf-8")
     return json.loads(json.dumps(payload, default=_json_default))

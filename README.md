@@ -736,6 +736,56 @@ short baselines are flagged, and a depth far from the catalogue value is called
 out. Products: `analysis/transit_fit.png`, `transit_fit.json` and
 `transit_fit_detrended.csv`.
 
+#### Submitting a transit to a database
+
+Every transit fit also writes `analysis/submission/`. Nothing is uploaded;
+the files are for you to check and submit by hand.
+
+- `<star>_<UTC date>_<filter>_varastro.txt` is for VarAstro / the Exoplanet
+  Transit Database (var.astro.cz). It has three columns and no header: BJD_TDB,
+  differential magnitude (0 at the out-of-transit level) and its error. On the
+  upload form set **Time standard** to BJD (TDB), not the geocentric JD the form
+  starts with, and **Brightness in** to Magnitudes.
+- `<star>_<UTC date>_<filter>_aavso.txt` is for the AAVSO Exoplanet Database,
+  using the header layout EXOTIC writes. Columns: `DATE,DIFF,ERR,DETREND_1,DETREND_2`
+  (BJD_TDB, raw normalised flux, error, airmass, fitted baseline). Enter your
+  **AAVSO observer code** in the transit options (`--obscode` on the command
+  line). RGB imaging filters are written as TR/TG/TB and L as CV; set **AAVSO
+  filter code** (`--aavso-filter`) for photometric filters.
+- `readiness.txt` lists the values to type into the VarAstro form and the
+  outcome of the checks.
+
+Both files hold the frames the fit used and the raw (not detrended) flux.
+The errors are the photometry's, scaled up until the fit's reduced χ² is 1, so
+they are never smaller than the real scatter. Wrong camera gain in the FITS
+header (`EGAIN`) is the usual reason for errors that are too small.
+
+The readiness report has three levels:
+
+- **Not ready** covers problems that would make a submission wrong:
+  - times not in BJD_TDB;
+  - no planet name;
+  - a detection under 3σ;
+  - a depth more than 3σ from the catalogue (wrong or blended star, variable comparison);
+  - an O − C more than 3σ from the ephemeris, which is usually a clock or time-system error and not a real timing variation;
+  - a check star that dips;
+  - neither ingress nor egress observed.
+- **Review** covers weaker points:
+  - a partial transit;
+  - a short baseline;
+  - few in-transit points;
+  - no check stars;
+  - correlated noise;
+  - a mid-time or depth that moves with the other flux measurement or with decorrelation;
+  - error bars that needed more than 2× scaling.
+- **Check yourself** lists what cannot be checked from the data:
+  - the capture PC's clock was NTP- or GPS-synced (the time stamps come from it);
+  - the star's identity;
+  - the observer and filter codes.
+
+  It also recommends reducing a first submission once with HOPS, EXOTIC or
+  AstroImageJ, to confirm that the mid-time and depth agree.
+
 Run the test suite (`./scripts/run_tests.sh` on Linux, which uses the same
 Python as `start.sh`):
 

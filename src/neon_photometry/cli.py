@@ -102,6 +102,9 @@ def _parser() -> argparse.ArgumentParser:
                                 help="Check-star photometry.csv (repeatable; default: the run's other targets)")
     transit_parser.add_argument("--decorrelate", action="store_true", help="Fit seeing, sky and position too")
     transit_parser.add_argument("--keep-flagged", action="store_true", help="Keep cloudy / low-altitude frames")
+    transit_parser.add_argument("--obscode", help="AAVSO observer code for the AAVSO submission file")
+    transit_parser.add_argument("--aavso-filter", dest="aavso_filter",
+                                help="AAVSO filter code (default: TR/TG/TB for RGB imaging filters, CV for L)")
 
     demo_parser = subparsers.add_parser("demo", help="Create a synthetic FITS observing run")
     demo_parser.add_argument("--root", type=Path, default=Path("demo_observing_run"))
@@ -213,11 +216,21 @@ def main() -> None:
         body.update({"csv": str(args.csv), "flux_method": args.flux,
                      "check_csvs": [str(p) for p in args.check_csvs] if args.check_csvs else None,
                      "decorrelate": ["fwhm", "sky", "shift_x", "shift_y"] if args.decorrelate else [],
-                     "exclude_flags": [] if args.keep_flagged else None})
+                     "exclude_flags": [] if args.keep_flagged else None,
+                     "obscode": args.obscode, "aavso_filter": args.aavso_filter})
         result = write_transit_product(args.csv, **transit_options(body))
         for line in result["verdict"]:
             print(f"  - {line}")
         print(f"Figure: {result['plot']}\nSummary: {result['json']}")
+        submission = result["submission"]
+        print(f"\nSubmission: {submission['status_text']}")
+        for label, items in (("Fix", submission["blockers"]), ("Review", submission["review"]),
+                             ("Check yourself", submission["manual"])):
+            for item in items:
+                print(f"  {label}: {item}")
+        for name, path in submission["files"].items():
+            print(f"  {name} file: {path}")
+        print(f"  Report: {submission['report']} (nothing has been uploaded)")
     elif args.command == "demo":
         print(json.dumps(create_demo_dataset(args.root), indent=2))
     elif args.command == "sample":

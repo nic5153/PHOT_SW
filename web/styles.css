@@ -760,6 +760,16 @@ th.num, td.num { text-align: right; }
 .period-verdict li { margin: 2px 0; overflow-wrap: anywhere; }
 .period-verdict li.warn { color: var(--warn-text); }
 .period-verdict:empty { display: none; }
+.submission-readiness { margin-top: 12px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 13px; color: var(--text-2); }
+.submission-readiness h4 { margin: 0 0 4px; font-size: 13px; }
+.submission-readiness .status { display: inline-block; margin-bottom: 4px; padding: 2px 8px; border-radius: var(--radius-sm); font-weight: 600; }
+.submission-readiness .status.not_ready { background: var(--critical-soft); color: var(--critical-text); }
+.submission-readiness .status.review { background: var(--warn-soft); color: var(--warn-text); }
+.submission-readiness .status.ready { background: var(--good-soft); color: var(--good-text); }
+.submission-readiness ul { margin: 4px 0 6px; padding-left: 18px; line-height: 1.45; }
+.submission-readiness li { margin: 2px 0; overflow-wrap: anywhere; }
+.submission-readiness li.blocker { color: var(--critical-text); }
+.submission-readiness li.warn { color: var(--warn-text); }
 .plot-enlarged { width: 95vw; max-width: none; max-height: 94vh; padding: 20px; border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); }
 .plot-enlarged::backdrop { background: rgba(0, 0, 0, 0.7); }
 .plot-enlarged img { display: block; width: 100%; margin-top: 15px; background: #fff; }
